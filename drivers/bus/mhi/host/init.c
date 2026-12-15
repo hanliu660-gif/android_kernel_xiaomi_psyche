@@ -15,9 +15,13 @@
 #include <linux/mhi.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#ifndef __GENKSYMS__
+#include <linux/of.h>
+#endif
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+#include "../../../soc/qcom/psyche-pcie.h"
 #include "internal.h"
 
 #define CREATE_TRACE_POINTS
@@ -78,6 +82,14 @@ const char *to_mhi_pm_state_str(u32 state)
 	return mhi_pm_state_str[index];
 }
 
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+bool psyche_mission_enabled(struct mhi_controller *c)
+{
+	return psyche_mission_mode() && c->name && !strcmp(c->name, "qcom-sdx55m") &&
+	       of_machine_is_compatible("xiaomi,psyche");
+}
+#endif
+
 static ssize_t serial_number_show(struct device *dev,
 				  struct device_attribute *attr,
 				  char *buf)
@@ -90,9 +102,9 @@ static ssize_t serial_number_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(serial_number);
 
-static ssize_t oem_pk_hash_show(struct device *dev,
-				struct device_attribute *attr,
-				char *buf)
+static ssize_t __oem_pk_hash_show(struct device *dev,
+				  struct device_attribute *attr,
+				  char *buf)
 {
 	struct mhi_device *mhi_dev = to_mhi_device(dev);
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
@@ -112,12 +124,33 @@ static ssize_t oem_pk_hash_show(struct device *dev,
 
 	return cnt;
 }
+
+static ssize_t oem_pk_hash_show(struct device *dev,
+				struct device_attribute *attr,
+				char *buf)
+{
+	struct mhi_controller *c = to_mhi_device(dev)->mhi_cntrl;
+	ssize_t ret;
+
+	if (!psyche_mission_enabled(c))
+		return __oem_pk_hash_show(dev, attr, buf);
+
+	if (mutex_lock_interruptible(&c->pm_mutex))
+		return -ERESTARTSYS;
+	if (!MHI_REG_ACCESS_VALID(READ_ONCE(c->pm_state)))
+		ret = -EIO;
+	else
+		ret = __oem_pk_hash_show(dev, attr, buf);
+	mutex_unlock(&c->pm_mutex);
+	return ret;
+}
+
 static DEVICE_ATTR_RO(oem_pk_hash);
 
-static ssize_t soc_reset_store(struct device *dev,
-			       struct device_attribute *attr,
-			       const char *buf,
-			       size_t count)
+static ssize_t __soc_reset_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf,
+				 size_t count)
 {
 	struct mhi_device *mhi_dev = to_mhi_device(dev);
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
@@ -125,11 +158,33 @@ static ssize_t soc_reset_store(struct device *dev,
 	mhi_soc_reset(mhi_cntrl);
 	return count;
 }
+
+static ssize_t soc_reset_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf,
+			       size_t count)
+{
+	struct mhi_controller *c = to_mhi_device(dev)->mhi_cntrl;
+	ssize_t ret;
+
+	if (!psyche_mission_enabled(c))
+		return __soc_reset_store(dev, attr, buf, count);
+
+	if (mutex_lock_interruptible(&c->pm_mutex))
+		return -ERESTARTSYS;
+	if (!MHI_REG_ACCESS_VALID(READ_ONCE(c->pm_state)))
+		ret = -EIO;
+	else
+		ret = __soc_reset_store(dev, attr, buf, count);
+	mutex_unlock(&c->pm_mutex);
+	return ret;
+}
+
 static DEVICE_ATTR_WO(soc_reset);
 
-static ssize_t trigger_edl_store(struct device *dev,
-			       struct device_attribute *attr,
-			       const char *buf, size_t count)
+static ssize_t __trigger_edl_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
 {
 	struct mhi_device *mhi_dev = to_mhi_device(dev);
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
@@ -149,6 +204,27 @@ static ssize_t trigger_edl_store(struct device *dev,
 
 	return count;
 }
+
+static ssize_t trigger_edl_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct mhi_controller *c = to_mhi_device(dev)->mhi_cntrl;
+	ssize_t ret;
+
+	if (!psyche_mission_enabled(c))
+		return __trigger_edl_store(dev, attr, buf, count);
+
+	if (mutex_lock_interruptible(&c->pm_mutex))
+		return -ERESTARTSYS;
+	if (!MHI_REG_ACCESS_VALID(READ_ONCE(c->pm_state)))
+		ret = -EIO;
+	else
+		ret = __trigger_edl_store(dev, attr, buf, count);
+	mutex_unlock(&c->pm_mutex);
+	return ret;
+}
+
 static DEVICE_ATTR_WO(trigger_edl);
 
 static struct attribute *mhi_dev_attrs[] = {
@@ -544,14 +620,24 @@ int mhi_init_mmio(struct mhi_controller *mhi_cntrl)
 	if (ret)
 		return ret;
 
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	if (psyche_mission_enabled(mhi_cntrl)) {
+		size_t span = (MHI_DEV_WAKE_DB + 1) * sizeof(u64);
+
+		if (!IS_ALIGNED(val, sizeof(u64)) || val < MHI_SOC_RESET_REQ_OFFSET + 4 ||
+		    mhi_cntrl->reg_len < span || val > mhi_cntrl->reg_len - span)
+			return -ERANGE;
+	}
+#endif
 	if (val >= mhi_cntrl->reg_len - (8 * MHI_DEV_WAKE_DB)) {
 		dev_err(dev, "CHDB offset: 0x%x is out of range: 0x%zx\n",
 			val, mhi_cntrl->reg_len - (8 * MHI_DEV_WAKE_DB));
 		return -ERANGE;
 	}
 
-	/* Setup wake db */
 	mhi_cntrl->wake_db = base + val + (8 * MHI_DEV_WAKE_DB);
+	if (psyche_mission_enabled(mhi_cntrl))
+		mhi_write_db(mhi_cntrl, mhi_cntrl->wake_db, 0);
 	mhi_cntrl->wake_set = false;
 
 	/* Setup channel db address for each channel in tre_ring */
@@ -618,6 +704,9 @@ void mhi_deinit_chan_ctxt(struct mhi_controller *mhi_cntrl,
 	tre_ring = &mhi_chan->tre_ring;
 	chan_ctxt = &mhi_cntrl->mhi_ctxt->chan_ctxt[mhi_chan->chan];
 
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	psyche_efs_reset(mhi_cntrl, mhi_chan->chan);
+#endif
 	if (!chan_ctxt->rbase) /* Already uninitialized */
 		return;
 
@@ -666,6 +755,7 @@ int mhi_init_chan_ctxt(struct mhi_controller *mhi_cntrl,
 	if (!buf_ring->base) {
 		dma_free_coherent(mhi_cntrl->cntrl_dev, tre_ring->alloc_size,
 				  tre_ring->pre_aligned, tre_ring->dma_handle);
+		tre_ring->base = NULL;
 		return -ENOMEM;
 	}
 
@@ -686,6 +776,9 @@ int mhi_init_chan_ctxt(struct mhi_controller *mhi_cntrl,
 	/* Update to all cores */
 	smp_wmb();
 
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	psyche_efs_reset(mhi_cntrl, mhi_chan->chan);
+#endif
 	return 0;
 }
 
@@ -1035,14 +1128,19 @@ int mhi_register_controller(struct mhi_controller *mhi_cntrl,
 	/* Init wakeup source */
 	device_init_wakeup(&mhi_dev->dev, true);
 
-	ret = device_add(&mhi_dev->dev);
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	ret = psyche_efs_init(mhi_cntrl);
 	if (ret)
 		goto err_release_dev;
+#endif
+	ret = device_add(&mhi_dev->dev);
+	if (ret)
+		goto err_efs;
 
 	if (mhi_cntrl->edl_trigger) {
 		ret = sysfs_create_file(&mhi_dev->dev.kobj, &dev_attr_trigger_edl.attr);
 		if (ret)
-			goto err_release_dev;
+			goto err_efs;
 	}
 
 	mhi_cntrl->mhi_dev = mhi_dev;
@@ -1051,7 +1149,11 @@ int mhi_register_controller(struct mhi_controller *mhi_cntrl,
 
 	return 0;
 
+err_efs:
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	psyche_efs_destroy(mhi_cntrl);
 err_release_dev:
+#endif
 	put_device(&mhi_dev->dev);
 error_setup_irq:
 	mhi_deinit_free_irq(mhi_cntrl);
@@ -1082,6 +1184,12 @@ void mhi_unregister_controller(struct mhi_controller *mhi_cntrl)
 		sysfs_remove_file(&mhi_dev->dev.kobj, &dev_attr_trigger_edl.attr);
 
 	destroy_workqueue(mhi_cntrl->hiprio_wq);
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	psyche_efs_destroy(mhi_cntrl);
+#else
+	psyche_mhi_er_poll_stop(mhi_cntrl);
+#endif
+	psyche_mhi_sfr_free(mhi_cntrl);
 	kfree(mhi_cntrl->mhi_cmd);
 	kfree(mhi_cntrl->mhi_event);
 
@@ -1124,6 +1232,11 @@ int mhi_prepare_for_power_up(struct mhi_controller *mhi_cntrl)
 	int ret;
 
 	mutex_lock(&mhi_cntrl->pm_mutex);
+
+	if (psyche_runtime_fatal_active(mhi_cntrl)) {
+		ret = -ENOLINK;
+		goto error_dev_ctxt;
+	}
 
 	ret = mhi_init_dev_ctxt(mhi_cntrl);
 	if (ret)

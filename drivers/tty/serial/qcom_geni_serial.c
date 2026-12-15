@@ -140,8 +140,6 @@ struct qcom_geni_serial_port {
 	bool rx_tx_swap;
 	bool cts_rts_swap;
 	bool suspended_clks_off;
-	bool psyche_bt, diag_off;
-	int diag_opp_ret, diag_se_ret, diag_icc_ret;
 
 	struct qcom_geni_private_data private_data;
 	const struct qcom_geni_device_data *dev_data;
@@ -1622,21 +1620,14 @@ static int geni_serial_resources_on(struct uart_port *uport)
 static int geni_serial_resources_off(struct uart_port *uport)
 {
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
-	int ret, opp_ret;
+	int ret;
 
-	opp_ret = dev_pm_opp_set_rate(uport->dev, 0);
+	dev_pm_opp_set_rate(uport->dev, 0);
 	ret = geni_se_resources_off(&port->se);
-	if (port->psyche_bt) {
-		port->diag_off = true;
-		port->diag_opp_ret = opp_ret;
-		port->diag_se_ret = ret;
-	}
 	if (ret)
 		return ret;
 
-	ret = geni_icc_disable(&port->se);
-	if (port->psyche_bt)
-		port->diag_icc_ret = ret;
+	geni_icc_disable(&port->se);
 
 	return 0;
 }
@@ -1810,8 +1801,6 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 	if (!res)
 		return -EINVAL;
 	uport->mapbase = res->start;
-	port->psyche_bt = res->start == 0x998000 &&
-			  of_machine_is_compatible("xiaomi,psyche");
 
 	uport->rs485_config = qcom_geni_rs485_config;
 	uport->rs485_supported = qcom_geni_rs485_supported;
@@ -1908,18 +1897,6 @@ static int qcom_geni_serial_suspend(struct device *dev)
 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
 		geni_icc_set_bw(&port->se);
 	}
-	if (port->psyche_bt) {
-		int ret;
-
-		port->diag_off = false;
-		port->diag_opp_ret = port->diag_se_ret = -ENODATA;
-		port->diag_icc_ret = -ENODATA;
-		ret = uart_suspend_port(private_data->drv, uport);
-		dev_info(dev, "psyche_bt suspend=%d wake=%u irq=%d off_called=%u opp0=%d se_off=%d icc_off=%d\n",
-			 ret, device_may_wakeup(dev), port->wakeup_irq, port->diag_off,
-			 port->diag_opp_ret, port->diag_se_ret, port->diag_icc_ret);
-		return ret;
-	}
 	return uart_suspend_port(private_data->drv, uport);
 }
 
@@ -1931,10 +1908,6 @@ static int qcom_geni_serial_resume(struct device *dev)
 	struct qcom_geni_private_data *private_data = uport->private_data;
 
 	ret = uart_resume_port(private_data->drv, uport);
-	if (port->psyche_bt)
-		dev_info(dev, "psyche_bt resume=%d wake=%u off_called=%u opp0=%d se_off=%d clocks_off=%u\n",
-			 ret, device_may_wakeup(dev), port->diag_off, port->diag_opp_ret,
-			 port->diag_se_ret, port->suspended_clks_off);
 	if (uart_console(uport)) {
 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
 		geni_icc_set_bw(&port->se);

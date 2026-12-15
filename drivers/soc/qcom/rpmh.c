@@ -21,7 +21,6 @@
 #include <soc/qcom/rpmh.h>
 
 #include "rpmh-internal.h"
-#include "psyche-rpmh.h"
 
 #define RPMH_TIMEOUT_MS			msecs_to_jiffies(10000)
 
@@ -282,7 +281,7 @@ static void cache_batch(struct rpmh_ctrlr *ctrlr, struct batch_cache_req *req)
 	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
 }
 
-static int flush_batch(struct rpmh_ctrlr *ctrlr, struct psyche_flush *diag)
+static int flush_batch(struct rpmh_ctrlr *ctrlr)
 {
 	struct batch_cache_req *req;
 	const struct rpmh_request *rpm_msg;
@@ -295,8 +294,6 @@ static int flush_batch(struct rpmh_ctrlr *ctrlr, struct psyche_flush *diag)
 			rpm_msg = req->rpm_msgs + i;
 			ret = rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr),
 						       &rpm_msg->msg);
-			if (ret && diag && !diag->batch_err)
-				diag->batch_err = ret;
 			if (ret)
 				break;
 		}
@@ -424,13 +421,12 @@ static int send_single(struct rpmh_ctrlr *ctrlr, enum rpmh_state state,
  * rpmh_flush() - Flushes the buffered sleep and wake sets to TCSes
  *
  * @ctrlr: Controller making request to flush cached data
- * @diag: Optional last-CPU snapshot, cleared by the caller
  *
  * Return:
  * * 0          - Success
  * * Error code - Otherwise
  */
-int rpmh_flush(struct rpmh_ctrlr *ctrlr, struct psyche_flush *diag)
+int rpmh_flush(struct rpmh_ctrlr *ctrlr)
 {
 	struct cache_req *p;
 	int ret = 0;
@@ -445,29 +441,6 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr, struct psyche_flush *diag)
 	if (!spin_trylock(&ctrlr->cache_lock))
 		return -EBUSY;
 
-	/* Also sample equal votes and unset fields on a reused TCS image. */
-	if (diag) {
-		struct psyche_cache *cache = &diag->cache;
-
-		diag->sampled = true;
-		diag->dirty = ctrlr->dirty;
-		list_for_each_entry(p, &ctrlr->cache, list) {
-			struct psyche_scalar *v;
-
-			if (cache->nr == ARRAY_SIZE(cache->entries)) {
-				cache->overflow++;
-				continue;
-			}
-			v = &cache->entries[cache->nr++];
-			v->addr = p->addr;
-			v->sleep = p->sleep_val;
-			v->wake = p->wake_val;
-			v->have_sleep = p->sleep_val != UINT_MAX;
-			v->have_wake = p->wake_val != UINT_MAX;
-			v->transition = is_req_valid(p);
-		}
-	}
-
 	if (!ctrlr->dirty) {
 		pr_debug("Skipping flush, TCS has latest data.\n");
 		goto write_next_wakeup;
@@ -477,7 +450,7 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr, struct psyche_flush *diag)
 	rpmh_rsc_invalidate(ctrlr_to_drv(ctrlr));
 
 	/* First flush the cached batch requests */
-	ret = flush_batch(ctrlr, diag);
+	ret = flush_batch(ctrlr);
 	if (ret)
 		goto exit;
 

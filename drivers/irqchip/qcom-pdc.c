@@ -20,8 +20,6 @@
 #include <linux/slab.h>
 #include <linux/types.h>
 
-#include "../soc/qcom/psyche-rpmh.h"
-
 #define PDC_MAX_GPIO_IRQS	256
 #define PDC_DRV_OFFSET		0x10000
 
@@ -55,35 +53,6 @@ static struct pdc_pin_region *pdc_region;
 static int pdc_region_cnt;
 static unsigned int pdc_version;
 static bool pdc_x1e_quirk;
-
-/* Kona rpmh-master-stats-v1 lives within the PDC's existing DRV mapping. */
-static void __iomem *psyche_profile_base;
-
-static bool psyche_timestamp(void __iomem *valid, u64 *ts)
-{
-	u32 lo, hi;
-
-	if (!(readl_relaxed(valid) & BIT(0)))
-		return false;
-
-	/* Match the stock valid/low/high order for the latched pair. */
-	lo = readl_relaxed(valid + 4);
-	hi = readl_relaxed(valid + 8);
-	*ts = ((u64)hi << 32) | lo;
-	return true;
-}
-
-void psyche_pdc_read(struct psyche_profile *profile)
-{
-	void __iomem *base = READ_ONCE(psyche_profile_base);
-
-	if (!base)
-		return;
-
-	profile->mapped = true;
-	profile->entry_valid = psyche_timestamp(base + 0x28, &profile->entry);
-	profile->exit_valid = psyche_timestamp(base + 0x3c, &profile->exit);
-}
 
 static void pdc_base_reg_write(void __iomem *base, int reg, u32 i, u32 val)
 {
@@ -449,10 +418,6 @@ static int qcom_pdc_probe(struct platform_device *pdev, struct device_node *pare
 	}
 
 	irq_domain_update_bus_token(pdc_domain, DOMAIN_BUS_WAKEUP);
-
-	if (of_machine_is_compatible("xiaomi,psyche") &&
-	    res.start == 0x0b220000 && res_size >= 0x1260)
-		WRITE_ONCE(psyche_profile_base, pdc_base + 0x1200);
 
 	return 0;
 

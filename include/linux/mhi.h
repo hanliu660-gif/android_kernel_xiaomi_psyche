@@ -688,6 +688,18 @@ int mhi_pm_resume(struct mhi_controller *mhi_cntrl);
 int mhi_pm_resume_force(struct mhi_controller *mhi_cntrl);
 
 /**
+ * psyche_mhi_fast_suspend - Retain SDX55M MHI state in software M3_FAST
+ * @mhi_cntrl: MHI controller
+ */
+int psyche_mhi_fast_suspend(struct mhi_controller *mhi_cntrl);
+
+/**
+ * psyche_mhi_fast_resume - Reconcile SDX55M MHI state from M3_FAST
+ * @mhi_cntrl: MHI controller
+ */
+int psyche_mhi_fast_resume(struct mhi_controller *mhi_cntrl);
+
+/**
  * mhi_download_rddm_image - Download ramdump image from device for
  *                           debugging purpose.
  * @mhi_cntrl: MHI controller

@@ -28,6 +28,7 @@
 
 #include <linux/soc/qcom/irq.h>
 
+#include "../../soc/qcom/psyche-pcie.h"
 #include "../core.h"
 #include "../pinconf.h"
 #include "../pinctrl-utils.h"
@@ -99,6 +100,36 @@ MSM_ACCESSOR(io)
 MSM_ACCESSOR(intr_cfg)
 MSM_ACCESSOR(intr_status)
 MSM_ACCESSOR(intr_target)
+
+#if IS_BUILTIN(CONFIG_PINCTRL_MSM)
+static DEFINE_RAW_SPINLOCK(psyche_tlmm_lock);
+static struct msm_pinctrl *psyche_tlmm;
+
+/* GPIO85 can read low on IN even when PERST# is driven high. */
+bool psyche_perst_driven_high(void)
+{
+	struct msm_pinctrl *pctrl;
+	const struct msm_pingroup *g;
+
+	guard(raw_spinlock_irqsave)(&psyche_tlmm_lock);
+	pctrl = psyche_tlmm;
+	if (!pctrl || pctrl->soc->ngroups <= 85)
+		return false;
+
+	g = &pctrl->soc->groups[85];
+	if (g->tile >= ARRAY_SIZE(pctrl->regs) || !pctrl->regs[g->tile])
+		return false;
+
+	return (msm_readl_ctl(pctrl, g) & BIT(9)) && (msm_readl_io(pctrl, g) & BIT(1));
+}
+
+static void psyche_tlmm_release(void *data)
+{
+	guard(raw_spinlock_irqsave)(&psyche_tlmm_lock);
+	if (psyche_tlmm == data)
+		psyche_tlmm = NULL;
+}
+#endif
 
 static void msm_ack_intr_status(struct msm_pinctrl *pctrl,
 				const struct msm_pingroup *g)
@@ -1596,6 +1627,15 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 		return ret;
 
 	platform_set_drvdata(pdev, pctrl);
+
+#if IS_BUILTIN(CONFIG_PINCTRL_MSM)
+	if (of_machine_is_compatible("xiaomi,psyche") &&
+	    of_device_is_compatible(pdev->dev.of_node, "qcom,sm8250-pinctrl") &&
+	    !devm_add_action(&pdev->dev, psyche_tlmm_release, pctrl)) {
+		guard(raw_spinlock_irqsave)(&psyche_tlmm_lock);
+		psyche_tlmm = pctrl;
+	}
+#endif
 
 	dev_dbg(&pdev->dev, "Probed Qualcomm pinctrl driver\n");
 

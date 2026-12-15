@@ -22,7 +22,7 @@
 #include "common.h"
 #include "gdsc.h"
 #include "reset.h"
-#include "../../soc/qcom/psyche-rpmh.h"
+#include "../../soc/qcom/psyche-pcie.h"
 
 enum {
 	P_BI_TCXO,
@@ -3632,6 +3632,7 @@ static const struct of_device_id gcc_sm8250_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, gcc_sm8250_match_table);
 
+#if IS_BUILTIN(CONFIG_PCIE_QCOM) && IS_BUILTIN(CONFIG_SM_GCC_8250)
 static struct regmap *psyche_gcc_map;
 
 #define PCIE0_PWR_ON		BIT(31)
@@ -3683,30 +3684,7 @@ int psyche_pcie0_gdsc(bool collapse, u32 *raw)
 
 	return ret;
 }
-
-void psyche_gcc_read(struct psyche_gdsc *snapshot)
-{
-	static const struct gdsc * const domains[] = {
-		&ufs_phy_gdsc, &pcie_0_gdsc, &pcie_2_gdsc, &usb30_prim_gdsc,
-		&hlos1_vote_mmnoc_mmu_tbu_sf1_gdsc, &hlos1_vote_mmnoc_mmu_tbu_sf0_gdsc,
-		&hlos1_vote_mmnoc_mmu_tbu_hf1_gdsc, &hlos1_vote_mmnoc_mmu_tbu_hf0_gdsc,
-	};
-	struct regmap *map = READ_ONCE(psyche_gcc_map);
-	unsigned int i;
-
-	/* qcom_cc_map uses unclocked MMIO with fast_io and no register cache. */
-	BUILD_BUG_ON(ARRAY_SIZE(domains) != ARRAY_SIZE(snapshot->raw));
-	if (!map || IS_ENABLED(CONFIG_PREEMPT_RT) || !gcc_sm8250_regmap_config.fast_io)
-		return;
-
-	for (i = 0; i < ARRAY_SIZE(domains); i++) {
-		if (regmap_read(map, domains[i]->gdscr, &snapshot->raw[i]))
-			continue;
-		snapshot->valid |= BIT(i);
-		if (snapshot->raw[i] & BIT(31))
-			snapshot->on |= BIT(i);
-	}
-}
+#endif
 
 static int gcc_sm8250_probe(struct platform_device *pdev)
 {
@@ -3765,6 +3743,8 @@ static int gcc_sm8250_probe(struct platform_device *pdev)
 			&gcc_cfg_noc_usb3_prim_axi_clk.clkr.hw,
 			&gcc_usb30_prim_master_clk.clkr.hw,
 			&gcc_usb30_prim_master_clk_src.clkr.hw,
+			/* The HS-only DWC3 wrapper manages its own sleep vote. */
+			&gcc_usb30_prim_sleep_clk.clkr.hw,
 			/* All three SE12 personalities at a90000 are disabled. */
 			&gcc_qupv3_wrap1_s4_clk.clkr.hw,
 			&gcc_qupv3_wrap1_s4_clk_src.clkr.hw,
@@ -3776,6 +3756,7 @@ static int gcc_sm8250_probe(struct platform_device *pdev)
 			&gcc_usb3_prim_phy_aux_clk.clkr.hw,
 			&gcc_usb3_prim_phy_com_aux_clk.clkr.hw,
 			&gcc_usb3_prim_phy_aux_clk_src.clkr.hw,
+			&gcc_usb3_prim_phy_pipe_clk.clkr.hw,
 		};
 		static struct clk_init_data init[ARRAY_SIZE(unused) + ARRAY_SIZE(ss)];
 		struct device_node *np;
@@ -3804,14 +3785,18 @@ static int gcc_sm8250_probe(struct platform_device *pdev)
 	}
 
 	ret = qcom_cc_really_probe(&pdev->dev, &gcc_sm8250_desc, regmap);
+#if IS_BUILTIN(CONFIG_PCIE_QCOM) && IS_BUILTIN(CONFIG_SM_GCC_8250)
 	if (!ret && of_machine_is_compatible("xiaomi,psyche"))
 		WRITE_ONCE(psyche_gcc_map, regmap);
+#endif
 	return ret;
 }
 
 static void gcc_sm8250_remove(struct platform_device *pdev)
 {
+#if IS_BUILTIN(CONFIG_PCIE_QCOM) && IS_BUILTIN(CONFIG_SM_GCC_8250)
 	WRITE_ONCE(psyche_gcc_map, NULL);
+#endif
 }
 
 static struct platform_driver gcc_sm8250_driver = {

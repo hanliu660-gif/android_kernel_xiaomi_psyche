@@ -368,7 +368,11 @@ static const struct mhi_channel_config modem_qcom_psyche_sdx55_channels[] = {
 	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 32, 1),
 	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 32, 1),
 	MHI_CHANNEL_CONFIG_UL(10, "EFS", 64, 1),
-	MHI_CHANNEL_CONFIG_DL(11, "EFS", 64, 1),
+	{
+		.num = 11, .name = "EFS", .num_elements = 64, .event_ring = 1,
+		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.doorbell = MHI_DB_BRST_DISABLE, .wake_capable = true,
+	},
 	MHI_CHANNEL_CONFIG_UL(14, "QMI", 32, 2),
 	MHI_CHANNEL_CONFIG_DL(15, "QMI", 32, 2),
 	MHI_CHANNEL_CONFIG_UL(20, "IPCR", 64, 2),
@@ -1188,6 +1192,20 @@ static const struct pci_device_id mhi_pci_id_table[] = {
 };
 MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
 
+static bool psyche_efs_defer_m0 = true;
+module_param(psyche_efs_defer_m0, bool, 0644);
+
+static bool psyche_mhi_fast_suspend_en = true;
+module_param_named(psyche_mhi_fast_suspend, psyche_mhi_fast_suspend_en, bool, 0644);
+MODULE_PARM_DESC(psyche_mhi_fast_suspend,
+		 "Use retained software M3_FAST during Psyche s2idle");
+
+enum psyche_sleep_mode {
+	PSYCHE_SLEEP_NONE,
+	PSYCHE_SLEEP_HW_M3,
+	PSYCHE_SLEEP_FAST,
+};
+
 enum mhi_pci_device_status {
 	MHI_PCI_DEV_STARTED,
 	MHI_PCI_DEV_SUSPENDED,
@@ -1201,6 +1219,16 @@ struct mhi_pci_device {
 	struct timer_list health_check_timer;
 	unsigned long status;
 	bool reset_on_remove;
+
+	/* Private to the Psyche system sleep path, never taken by runtime PM. */
+	struct mutex sleep_lock;
+	struct notifier_block sleep_nb;
+	enum psyche_sleep_mode sleep_mode;
+	bool sleep_registered;
+	bool sleep_disabled;
+	bool defer_m0;
+	bool defer_m0_pending;
+	bool removing;
 };
 
 static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
@@ -1392,6 +1420,13 @@ static bool psyche_is_sdx55m(struct pci_dev *pdev)
 	       pdev->vendor == PCI_VENDOR_ID_QCOM && pdev->device == 0x0306;
 }
 
+static bool psyche_is_modem_pci(struct pci_dev *pdev)
+{
+	return psyche_is_sdx55m(pdev) &&
+	       pci_domain_nr(pdev->bus) == 2 &&
+	       !strcmp(pci_name(pdev), "0002:01:00.0");
+}
+
 static int mhi_pci_get_irqs(struct mhi_controller *mhi_cntrl,
 			    const struct mhi_controller_config *mhi_cntrl_config)
 {
@@ -1456,6 +1491,47 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
 	pm_runtime_put(mhi_cntrl->cntrl_dev);
 }
 
+static int psyche_post_suspend(struct notifier_block *nb, unsigned long event, void *data);
+
+/* Balance only the system-sleep disable owned by this driver. */
+static void psyche_sleep_put(struct mhi_pci_device *m)
+{
+	lockdep_assert_held(&m->sleep_lock);
+	m->defer_m0_pending = false;
+	m->defer_m0 = false;
+	if (m->sleep_disabled) {
+		m->sleep_disabled = false;
+		pm_runtime_enable(m->mhi_cntrl.cntrl_dev);
+	}
+}
+
+/* Recovery takes ownership of the hardware. Never replay an old M3 exit. */
+static void psyche_sleep_abort(struct mhi_pci_device *m)
+{
+	lockdep_assert_held(&m->sleep_lock);
+	if (!m->sleep_disabled)
+		return;
+	if (!m->defer_m0_pending && !m->removing)
+		pm_system_wakeup();
+	clear_bit(MHI_PCI_DEV_KEEP_D0, &m->status);
+	clear_bit(MHI_PCI_DEV_SUSPENDED, &m->status);
+	m->sleep_mode = PSYCHE_SLEEP_NONE;
+	psyche_sleep_put(m);
+}
+
+static void psyche_sleep_unregister(struct mhi_pci_device *m)
+{
+	if (!m->sleep_registered)
+		return;
+	scoped_guard(mutex, &m->sleep_lock) {
+		m->removing = true;
+		psyche_sleep_abort(m);
+	}
+	/* A running POST callback can be waiting on sleep_lock. */
+	unregister_pm_notifier(&m->sleep_nb);
+	m->sleep_registered = false;
+}
+
 static void mhi_pci_recovery_work(struct work_struct *work)
 {
 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
@@ -1463,6 +1539,13 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
 	int err;
+
+	if (psyche_is_sdx55m(pdev)) {
+		guard(mutex)(&mhi_pdev->sleep_lock);
+		if (mhi_pdev->removing)
+			return;
+		psyche_sleep_abort(mhi_pdev);
+	}
 
 	dev_warn(&pdev->dev, "device recovery started\n");
 
@@ -1583,6 +1666,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!mhi_pdev)
 		return -ENOMEM;
 
+	mutex_init(&mhi_pdev->sleep_lock);
 	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
 
 	if (pdev->is_virtfn && info->vf_config)
@@ -1702,6 +1786,14 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (err)
 		return err;
 
+	if (psyche_is_sdx55m(pdev)) {
+		mhi_pdev->sleep_nb.notifier_call = psyche_post_suspend;
+		err = register_pm_notifier(&mhi_pdev->sleep_nb);
+		if (err)
+			goto err_unregister;
+		mhi_pdev->sleep_registered = true;
+	}
+
 	/* MHI bus does not power up the controller by default */
 	err = mhi_prepare_for_power_up(mhi_cntrl);
 	if (err) {
@@ -1734,6 +1826,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 err_unprepare:
 	mhi_unprepare_after_power_down(mhi_cntrl);
 err_unregister:
+	psyche_sleep_unregister(mhi_pdev);
 	mhi_unregister_controller(mhi_cntrl);
 	if (psyche_is_sdx55m(pdev) && psyche_msi_sink_page) {
 		struct iommu_domain *dom = iommu_get_domain_for_dev(&pdev->dev);
@@ -1751,10 +1844,16 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 
+	psyche_sleep_unregister(mhi_pdev);
 	pci_disable_sriov(pdev);
 
-	if (pdev->is_physfn)
-		timer_delete_sync(&mhi_pdev->health_check_timer);
+	if (pdev->is_physfn) {
+		/* A running recovery worker can rearm this before it exits. */
+		if (psyche_is_sdx55m(pdev))
+			timer_shutdown_sync(&mhi_pdev->health_check_timer);
+		else
+			timer_delete_sync(&mhi_pdev->health_check_timer);
+	}
 	cancel_work_sync(&mhi_pdev->recovery_work);
 
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
@@ -1789,6 +1888,11 @@ static void mhi_pci_reset_prepare(struct pci_dev *pdev)
 {
 	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+
+	if (psyche_is_sdx55m(pdev)) {
+		guard(mutex)(&mhi_pdev->sleep_lock);
+		psyche_sleep_abort(mhi_pdev);
+	}
 
 	dev_info(&pdev->dev, "reset\n");
 
@@ -1848,6 +1952,11 @@ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
 	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 
+	if (psyche_is_sdx55m(pdev)) {
+		guard(mutex)(&mhi_pdev->sleep_lock);
+		psyche_sleep_abort(mhi_pdev);
+	}
+
 	dev_err(&pdev->dev, "PCI error detected, state = %u\n", state);
 
 	if (state == pci_channel_io_perm_failure)
@@ -1896,29 +2005,30 @@ static const struct pci_error_handlers mhi_pci_err_handler = {
 
 static int mhi_pci_runtime_resume(struct device *dev);
 
-static int mhi_pci_suspend_common(struct device *dev, bool keep_d0)
+static int mhi_pci_suspend_hw(struct device *dev, bool keep_d0, bool use_fast)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	int err;
 
-	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
-		return 0;
-
-	if (pdev->is_physfn)
-		timer_delete(&mhi_pdev->health_check_timer);
-
-	cancel_work_sync(&mhi_pdev->recovery_work);
-
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 			mhi_cntrl->ee != MHI_EE_AMSS)
 		goto pci_suspend; /* Nothing to do at MHI level */
 
-	/* Transition to M3 state */
-	err = mhi_pm_suspend(mhi_cntrl);
+	/* Transition to M3_FAST (Psyche s2idle) or ordinary hardware M3 */
+	if (use_fast) {
+		err = psyche_mhi_fast_suspend(mhi_cntrl);
+		if (!err)
+			mhi_pdev->sleep_mode = PSYCHE_SLEEP_FAST;
+	} else {
+		err = mhi_pm_suspend(mhi_cntrl);
+		if (!err)
+			mhi_pdev->sleep_mode = PSYCHE_SLEEP_HW_M3;
+	}
 	if (err) {
 		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
+		mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
 		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
 		if (keep_d0 && pdev->is_physfn)
 			mod_timer(&mhi_pdev->health_check_timer,
@@ -1927,8 +2037,9 @@ static int mhi_pci_suspend_common(struct device *dev, bool keep_d0)
 	}
 
 	/*
-	 * M3 quiesces DMA. Save here so PCI noirq keeps the endpoint and
-	 * its upstream bridge in D0 without dropping the enable reference.
+	 * M3/M3_FAST keeps the link retained. Save here so PCI noirq keeps the
+	 * endpoint and its upstream bridge in D0 without dropping the enable
+	 * reference.
 	 */
 	if (keep_d0) {
 		set_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
@@ -1948,6 +2059,22 @@ pci_suspend:
 	return 0;
 }
 
+static int mhi_pci_suspend_common(struct device *dev, bool keep_d0)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+
+	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
+		return 0;
+
+	if (pdev->is_physfn)
+		timer_delete(&mhi_pdev->health_check_timer);
+
+	cancel_work_sync(&mhi_pdev->recovery_work);
+
+	return mhi_pci_suspend_hw(dev, keep_d0, false);
+}
+
 static int __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 {
 	return mhi_pci_suspend_common(dev, false);
@@ -1958,15 +2085,16 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	enum psyche_sleep_mode sleep_mode;
 	int err;
 
 	if (!test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
 		return 0;
 
+	sleep_mode = mhi_pdev->sleep_mode;
+	mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
+
 	if (test_and_clear_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status)) {
-		if (!strcmp(pci_name(pdev), "0002:01:00.0"))
-			dev_info(dev, "D0 retention resume ns=%llu wake_enabled=%u\n",
-				 ktime_get_boottime_ns(), device_may_wakeup(dev));
 		/* PCI core handles any required configuration restore. */
 		pci_set_master(pdev);
 	} else {
@@ -1982,8 +2110,11 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 			mhi_cntrl->ee != MHI_EE_AMSS)
 		return 0; /* Nothing to do at MHI level */
 
-	/* Exit M3, transition to M0 state */
-	err = mhi_pm_resume(mhi_cntrl);
+	/* Reconcile M3_FAST or exit hardware M3 to M0 state */
+	if (sleep_mode == PSYCHE_SLEEP_FAST)
+		err = psyche_mhi_fast_resume(mhi_cntrl);
+	else
+		err = mhi_pm_resume(mhi_cntrl);
 	if (err) {
 		dev_err(&pdev->dev, "failed to resume device: %d\n", err);
 		goto err_recovery;
@@ -2010,31 +2141,101 @@ err_recovery:
 	return 0;
 }
 
-static int  __maybe_unused mhi_pci_suspend(struct device *dev)
+static int psyche_post_suspend(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct mhi_pci_device *m = container_of(nb, struct mhi_pci_device, sleep_nb);
+	struct device *dev = m->mhi_cntrl.cntrl_dev;
+
+	if (event != PM_POST_SUSPEND)
+		return NOTIFY_DONE;
+
+	guard(mutex)(&m->sleep_lock);
+	if (!m->defer_m0_pending || m->removing)
+		return NOTIFY_DONE;
+
+	/*
+	 * Consume SUSPENDED/KEEP_D0 exactly once. Reuse the normal health
+	 * timer, last-busy update and asynchronous recovery on failure.
+	 */
+	mhi_pci_runtime_resume(dev);
+	psyche_sleep_put(m);
+	return NOTIFY_OK;
+}
+
+static int __maybe_unused mhi_pci_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
-	bool psyche = psyche_is_sdx55m(pdev);
-	bool keep_d0 = psyche && pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+	struct mhi_pci_device *m = dev_get_drvdata(dev);
+	bool keep_d0, use_fast;
 	int ret;
 
-	pm_runtime_disable(dev);
-	ret = mhi_pci_suspend_common(dev, keep_d0);
-	if (ret && psyche)
-		pm_runtime_enable(dev);
+	if (!psyche_is_sdx55m(pdev)) {
+		pm_runtime_disable(dev);
+		return mhi_pci_suspend_common(dev, false);
+	}
 
+	/*
+	 * Do not publish the system PM reference or SUSPENDED until any
+	 * previous recovery has drained. It takes sleep_lock and can rearm
+	 * the health timer. A failed M3 exit has no other recovery trigger,
+	 * so run queued work to completion before taking sleep_lock.
+	 */
+	if (pdev->is_physfn)
+		timer_delete_sync(&m->health_check_timer);
+	flush_work(&m->recovery_work);
+
+	guard(mutex)(&m->sleep_lock);
+	if (m->removing || m->sleep_disabled)
+		return -EBUSY;
+	pm_runtime_disable(dev);
+	m->sleep_disabled = true;
+	keep_d0 = pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+	use_fast = keep_d0 && READ_ONCE(psyche_mhi_fast_suspend_en) &&
+		   psyche_is_modem_pci(pdev);
+	/*
+	 * Fast-suspended modem may already have autonomous M0/M2 activity and
+	 * pending event rings; reconcile immediately on resume rather than
+	 * deferring behind userspace thaw (0095 applies to hardware M3 only).
+	 */
+	m->defer_m0 = keep_d0 && !use_fast && READ_ONCE(psyche_efs_defer_m0);
+	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &m->status))
+		return 0;
+	if (pdev->is_physfn)
+		timer_delete_sync(&m->health_check_timer);
+	ret = mhi_pci_suspend_hw(dev, keep_d0, use_fast);
+	if (ret)
+		psyche_sleep_put(m);
 	return ret;
 }
 
 static int __maybe_unused mhi_pci_resume(struct device *dev)
 {
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mhi_pci_device *m = dev_get_drvdata(dev);
 	int ret;
 
-	/* Depending the platform, device may have lost power (d3cold), we need
-	 * to resume it now to check its state and recover when necessary.
-	 */
-	ret = mhi_pci_runtime_resume(dev);
-	pm_runtime_enable(dev);
+	if (!psyche_is_sdx55m(pdev)) {
+		ret = mhi_pci_runtime_resume(dev);
+		pm_runtime_enable(dev);
+		return ret;
+	}
 
+	guard(mutex)(&m->sleep_lock);
+	if (!m->sleep_disabled || m->defer_m0_pending || m->removing)
+		return 0;
+
+	if (m->defer_m0 && m->sleep_mode != PSYCHE_SLEEP_FAST &&
+	    test_bit(MHI_PCI_DEV_SUSPENDED, &m->status) &&
+	    test_bit(MHI_PCI_DEV_KEEP_D0, &m->status) &&
+	    test_bit(MHI_PCI_DEV_STARTED, &m->status) &&
+	    m->mhi_cntrl.ee == MHI_EE_AMSS) {
+		pci_set_master(pdev);
+		m->defer_m0_pending = true;
+		return 0;
+	}
+
+	ret = mhi_pci_runtime_resume(dev);
+	psyche_sleep_put(m);
 	return ret;
 }
 
@@ -2049,6 +2250,7 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
 	 * context.
 	 */
 	flush_work(&mhi_pdev->recovery_work);
+	mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
 		mhi_unprepare_after_power_down(mhi_cntrl);

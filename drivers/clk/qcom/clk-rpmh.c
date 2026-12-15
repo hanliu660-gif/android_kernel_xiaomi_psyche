@@ -9,10 +9,6 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-#ifndef __GENKSYMS__
-#include <linux/suspend.h>
-#include <trace/events/power.h>
-#endif
 #include <linux/string_choices.h>
 #include <soc/qcom/cmd-db.h>
 #include <soc/qcom/rpmh.h>
@@ -917,77 +913,6 @@ static struct clk_hw *of_clk_rpmh_hw_get(struct of_phandle_args *clkspec,
 
 	return rpmh->clks[idx];
 }
-
-#if IS_BUILTIN(CONFIG_QCOM_CLK_RPMH) && defined(CONFIG_TRACEPOINTS)
-/* s2idle skips syscore_suspend(). Sample at the last machine_suspend entry. */
-static struct {
-	u32 state, sent;
-	char name[48];
-} psyche_votes[ARRAY_SIZE(sm8250_rpmh_clocks)];
-static unsigned int psyche_samples;
-
-static void psyche_clk_sample(void *unused, const char *action, int val, bool start)
-{
-	unsigned int i;
-
-	if (!start || val != PM_SUSPEND_TO_IDLE || strcmp(action, "machine_suspend"))
-		return;
-	psyche_samples++;
-	for (i = 0; i < ARRAY_SIZE(psyche_votes); i++) {
-		struct clk_hw *hw = sm8250_rpmh_clocks[i];
-		struct clk_rpmh *c;
-
-		if (!hw)
-			continue;
-		c = to_clk_rpmh(hw);
-		psyche_votes[i].state = READ_ONCE(c->state);
-		psyche_votes[i].sent = READ_ONCE(c->last_sent_aggr_state);
-	}
-}
-
-static int psyche_clk_pm(struct notifier_block *nb, unsigned long event, void *data)
-{
-	unsigned int i;
-
-	if (event == PM_SUSPEND_PREPARE)
-		psyche_samples = 0;
-	if (event != PM_POST_SUSPEND || !psyche_samples)
-		return NOTIFY_DONE;
-
-	for (i = 0; i < ARRAY_SIZE(psyche_votes); i++) {
-		u32 v = psyche_votes[i].state, sent = psyche_votes[i].sent;
-
-		if (!psyche_votes[i].name[0] || (!v && !sent && i != RPMH_CXO_CLK))
-			continue;
-		if (i == RPMH_IPA_CLK) {
-			pr_info("psyche_clk %s bcm_active=%u\n", psyche_votes[i].name, sent);
-			continue;
-		}
-		pr_info("psyche_clk %s active=%u sleep=%u wake=%u sent_mask=%#x\n",
-			psyche_votes[i].name, !!(v & BIT(RPMH_ACTIVE_ONLY_STATE)),
-			!!(v & BIT(RPMH_SLEEP_STATE)), !!(v & BIT(RPMH_WAKE_ONLY_STATE)), sent);
-	}
-	return NOTIFY_OK;
-}
-
-static int __init psyche_clk_diag_init(void)
-{
-	unsigned int i;
-
-	if (!of_machine_is_compatible("xiaomi,psyche"))
-		return 0;
-	for (i = 0; i < ARRAY_SIZE(psyche_votes); i++) {
-		struct clk_hw *hw = sm8250_rpmh_clocks[i];
-
-		if (hw && hw->core)
-			strscpy(psyche_votes[i].name, clk_hw_get_name(hw));
-	}
-	if (!register_trace_suspend_resume(psyche_clk_sample, NULL))
-		pm_notifier(psyche_clk_pm, 0);
-	return 0;
-}
-late_initcall(psyche_clk_diag_init);
-#endif
 
 static int clk_rpmh_probe(struct platform_device *pdev)
 {

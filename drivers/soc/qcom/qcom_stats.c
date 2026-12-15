@@ -302,7 +302,6 @@ static void qcom_create_subsystem_stat_files(struct dentry *root,
 
 static int qcom_stats_probe(struct platform_device *pdev)
 {
-	struct resource *res;
 	void __iomem *reg;
 	struct dentry *root;
 	const struct stats_config *config;
@@ -313,7 +312,7 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	if (!config)
 		return -ENODEV;
 
-	reg = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+	reg = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
 	if (IS_ERR(reg))
 		return -ENOMEM;
 
@@ -339,11 +338,6 @@ static int qcom_stats_probe(struct platform_device *pdev)
 		else
 			return PTR_ERR(qcom_stats_qmp);
 	}
-
-	if (of_machine_is_compatible("xiaomi,psyche") &&
-	    res->start == 0x0c3f0000 && resource_size(res) >= 0x20)
-		dev_info(&pdev->dev, "psyche_stats rpm_offset=0x%x ddr_offset=0x%x\n",
-			 readl(reg + 0x04), readl(reg + 0x1c));
 
 	root = debugfs_create_dir("qcom_stats", NULL);
 

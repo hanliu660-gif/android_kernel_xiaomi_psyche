@@ -7,7 +7,6 @@
 #define pr_fmt(fmt) "%s " fmt, KBUILD_MODNAME
 
 #include <linux/atomic.h>
-#include <linux/bitfield.h>
 #include <linux/cpu_pm.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -16,7 +15,6 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
-#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -27,10 +25,6 @@
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
-#include <linux/string.h>
-#ifndef __GENKSYMS__
-#include <linux/suspend.h>
-#endif
 #include <linux/wait.h>
 
 #include <clocksource/arm_arch_timer.h>
@@ -39,7 +33,6 @@
 #include <dt-bindings/soc/qcom,rpmh-rsc.h>
 
 #include "rpmh-internal.h"
-#include "psyche-rpmh.h"
 
 #define CREATE_TRACE_POINTS
 #include "trace-rpmh.h"
@@ -839,348 +832,6 @@ exit:
 	writel_relaxed(hi, drv->base + RSC_DRV_CTL_TCS_DATA_HI);
 }
 
-/* One APPS RSC on psyche. Count decisions only during system suspend. */
-static struct rsc_drv *psyche_apps;
-static u32 psyche_solver;
-static atomic_t psyche_pre_off, psyche_busy, psyche_ok, psyche_err;
-
-struct psyche_tcs_state {
-	u32 status, enabled, issued, complete;
-};
-
-struct psyche_edge {
-	struct psyche_profile profile;
-	struct psyche_tcs_state sleep, wake;
-	u64 counter;
-};
-
-struct psyche_exec {
-	struct psyche_edge before, after;
-	struct psyche_gdsc gcc;
-	u32 hi, lo, cpu;
-	int ret;
-};
-
-static struct psyche_exec psyche_attempts[16];
-static atomic_t psyche_attempt_count;
-
-static void psyche_read_status(struct rsc_drv *drv, int type,
-			       struct psyche_tcs_state *out, u32 previous)
-{
-	const struct tcs_group *g = &drv->tcs[type];
-	unsigned long mask;
-	unsigned int j;
-
-	/* First TCS in each group: 2 (SLEEP) and 5 (WAKE) on Kona DRV2. */
-	out->status = read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], g->offset);
-	out->enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], g->offset);
-	/* Keep sampling the original slots even if hardware cleared enable. */
-	mask = out->enabled | previous;
-	for_each_set_bit(j, &mask, g->ncpt) {
-		u32 val = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], g->offset, j);
-
-		if (val & CMD_STATUS_ISSUED)
-			out->issued |= BIT(j);
-		if (val & CMD_STATUS_COMPL)
-			out->complete |= BIT(j);
-	}
-}
-
-static void psyche_read_edge(struct rsc_drv *drv, struct psyche_edge *edge,
-			     const struct psyche_edge *prev)
-{
-	if (IS_BUILTIN(CONFIG_QCOM_PDC))
-		psyche_pdc_read(&edge->profile);
-	psyche_read_status(drv, SLEEP_TCS, &edge->sleep, prev ? prev->sleep.enabled : 0);
-	psyche_read_status(drv, WAKE_TCS, &edge->wake, prev ? prev->wake.enabled : 0);
-}
-
-struct psyche_exec *psyche_exec_begin(unsigned int cpu)
-{
-	struct rsc_drv *drv = READ_ONCE(psyche_apps);
-	struct psyche_exec *a;
-	unsigned int n;
-
-	if (!drv || !atomic_read(&psyche_pre_off) ||
-	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
-	    !drv->tcs[SLEEP_TCS].num_tcs || !drv->tcs[WAKE_TCS].num_tcs ||
-	    !drv->tcs[CONTROL_TCS].num_tcs)
-		return NULL;
-
-	n = atomic_inc_return(&psyche_attempt_count) - 1;
-	if (n >= ARRAY_SIZE(psyche_attempts))
-		return NULL;
-
-	a = &psyche_attempts[n];
-	a->cpu = cpu;
-	if (IS_BUILTIN(CONFIG_SM_GCC_8250))
-		psyche_gcc_read(&a->gcc);
-	a->hi = readl_relaxed(drv->base + RSC_DRV_CTL_TCS_DATA_HI);
-	a->lo = readl_relaxed(drv->base + RSC_DRV_CTL_TCS_DATA_LO);
-	psyche_read_edge(drv, &a->before, NULL);
-	a->before.counter = arch_timer_read_counter();
-	return a;
-}
-
-void psyche_exec_end(struct psyche_exec *a, int ret)
-{
-	a->after.counter = arch_timer_read_counter();
-	a->ret = ret;
-	psyche_read_edge(psyche_apps, &a->after, &a->before);
-}
-
-static u64 psyche_ms(u64 ticks, u32 hz)
-{
-	return hz ? mul_u64_u32_div(ticks, 1000, hz) : 0;
-}
-
-static void psyche_print_exec(void)
-{
-	unsigned int total = atomic_read(&psyche_attempt_count);
-	unsigned int nr = min_t(unsigned int, total, ARRAY_SIZE(psyche_attempts));
-	u32 hz = arch_timer_get_rate();
-	unsigned int i;
-
-	pr_info("psyche_exec attempts=%u saved=%u overflow=%u hz=%u tcs=status/en/issued/complete gcc=ufs/pcie0/pcie2/usb/sf1/sf0/hf1/hf0\n",
-		total, nr, total - nr, hz);
-	for (i = 0; i < nr; i++) {
-		const struct psyche_exec *a = &psyche_attempts[i];
-		const struct psyche_profile *p = &a->before.profile, *q = &a->after.profile;
-		const struct psyche_tcs_state *s = &a->before.sleep, *t = &a->after.sleep;
-		const struct psyche_tcs_state *w = &a->before.wake, *v = &a->after.wake;
-		const struct psyche_gdsc *g = &a->gcc;
-		u64 wall = a->after.counter - a->before.counter;
-		bool entry = q->entry_valid && (!p->entry_valid || p->entry != q->entry);
-		bool exit = q->exit_valid && (!p->exit_valid || p->exit != q->exit);
-		bool fresh = entry && exit && q->exit > q->entry;
-		u64 prof = fresh ? q->exit - q->entry : 0;
-
-		pr_info("psyche_exec seq=%u cpu=%u ret=%d wall_ticks=%llu wall_ms=%llu ctl=%08x:%08x\n",
-			i, a->cpu, a->ret, wall, psyche_ms(wall, hz), a->hi, a->lo);
-		pr_info("psyche_profile seq=%u mapped=%u entry=%u:%llu->%u:%llu exit=%u:%llu->%u:%llu entry_changed=%u exit_changed=%u fresh=%u prof_ticks=%llu prof_ms=%llu\n",
-			i, q->mapped, p->entry_valid, p->entry, q->entry_valid, q->entry,
-			p->exit_valid, p->exit, q->exit_valid, q->exit,
-			entry, exit, fresh, prof, psyche_ms(prof, hz));
-		pr_info("psyche_tcs_exec seq=%u S2=%x/%x/%x/%x->%x/%x/%x/%x W5=%x/%x/%x/%x->%x/%x/%x/%x\n",
-			i, s->status, s->enabled, s->issued, s->complete,
-			t->status, t->enabled, t->issued, t->complete,
-			w->status, w->enabled, w->issued, w->complete,
-			v->status, v->enabled, v->issued, v->complete);
-		if (!i || memcmp(g, &psyche_attempts[i - 1].gcc, sizeof(*g)))
-			pr_info("psyche_gdsc seq=%u valid=%02x on=%02x raw=%08x/%08x/%08x/%08x/%08x/%08x/%08x/%08x\n",
-				i, g->valid, g->on, g->raw[0], g->raw[1], g->raw[2], g->raw[3],
-				g->raw[4], g->raw[5], g->raw[6], g->raw[7]);
-	}
-}
-
-struct psyche_slot {
-	u32 addr, data;
-	u8 tcs, cmd;
-};
-
-struct psyche_group {
-	u32 nr, overflow;
-	struct psyche_slot slots[MAX_TCS_SLOTS];
-};
-
-struct psyche_image {
-	struct psyche_flush flush;
-	struct psyche_group sleep, wake;
-	struct psyche_bcms bcms;
-	struct psyche_pds pds;
-	int ret;
-};
-
-/*
- * Serialized by the APPS RSC last-CPU path. Keep consecutive identical
- * images once. On exhaustion preserve the first seven and the latest.
- * The PM notifier runs outside the system-suspend idle loop.
- */
-static struct psyche_image psyche_tmp, psyche_images[8];
-static unsigned int psyche_repeats[ARRAY_SIZE(psyche_images)];
-static unsigned int psyche_nr, psyche_lost, psyche_dirty, psyche_reused;
-static int psyche_batch_err;
-
-static void psyche_read_group(struct rsc_drv *drv, int type, struct psyche_group *out)
-{
-	const struct tcs_group *g = &drv->tcs[type];
-	int i, j;
-
-	for (i = g->offset; i < g->offset + g->num_tcs; i++) {
-		unsigned long mask = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i);
-
-		for_each_set_bit(j, &mask, 32) {
-			struct psyche_slot *v;
-
-			if (j >= g->ncpt || out->nr == ARRAY_SIZE(out->slots)) {
-				out->overflow++;
-				continue;
-			}
-			v = &out->slots[out->nr++];
-			v->tcs = i;
-			v->cmd = j;
-			v->addr = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
-			v->data = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_DATA], i, j);
-		}
-	}
-}
-
-static void psyche_capture(struct rsc_drv *drv, int ret)
-{
-	struct psyche_image *img = &psyche_tmp;
-	unsigned int n = psyche_nr;
-
-	/* A failed flush can leave a partial hardware image. Label it too. */
-	psyche_read_group(drv, SLEEP_TCS, &img->sleep);
-	psyche_read_group(drv, WAKE_TCS, &img->wake);
-	if (IS_BUILTIN(CONFIG_INTERCONNECT_QCOM_BCM_VOTER))
-		psyche_bcm_snapshot(&img->bcms);
-	if (IS_BUILTIN(CONFIG_QCOM_RPMHPD))
-		psyche_pd_snapshot(&img->pds, &img->flush.cache);
-
-	img->ret = ret;
-	if (img->flush.dirty)
-		psyche_dirty++;
-	else
-		psyche_reused++;
-	if (!psyche_batch_err)
-		psyche_batch_err = img->flush.batch_err;
-
-	/* Count dirty/reused separately so a clean reuse doesn't double the log. */
-	img->flush.dirty = false;
-	if (n && !memcmp(img, &psyche_images[n - 1], sizeof(*img))) {
-		psyche_repeats[n - 1]++;
-		return;
-	}
-	if (n == ARRAY_SIZE(psyche_images)) {
-		n--;
-		psyche_lost += psyche_repeats[n];
-	} else {
-		psyche_nr++;
-	}
-	psyche_images[n] = *img;
-	psyche_repeats[n] = 1;
-}
-
-static bool psyche_lookup(u32 addr, char *name)
-{
-	if (IS_BUILTIN(CONFIG_QCOM_COMMAND_DB))
-		return psyche_cmd_name(addr, name);
-	strscpy(name, "?", 9);
-	return false;
-}
-
-static void psyche_print_group(const char *type, const struct psyche_group *g)
-{
-	unsigned int i;
-
-	for (i = 0; i < g->nr; i++) {
-		const struct psyche_slot *v = &g->slots[i];
-		char name[9], extra[64] = "";
-		u32 data = v->data;
-
-		if (psyche_lookup(v->addr, name))
-			scnprintf(extra, sizeof(extra), " valid=%d commit=%d x=%u y=%u",
-				  !!(data & BCM_TCS_CMD_VALID_MASK),
-				  !!(data & BCM_TCS_CMD_COMMIT_MASK),
-				  (u32)FIELD_GET(BCM_TCS_CMD_VOTE_X_MASK, data),
-				  (u32)FIELD_GET(BCM_TCS_CMD_VOTE_Y_MASK, data));
-
-		pr_info("psyche_tcs %s %u.%u %s %#x=%#x%s\n", type, v->tcs, v->cmd,
-			name, v->addr, data, extra);
-	}
-}
-
-static void psyche_print_image(const struct psyche_image *img, unsigned int n)
-{
-	const struct psyche_cache *cache = &img->flush.cache;
-	const struct psyche_bcms *bcms = &img->bcms;
-	unsigned int i;
-
-	pr_info("psyche_image %u repeats=%u ret=%d batch_err=%d scalar=%u bcm=%u pending=%u busy=%u sleep=%u wake=%u overflow(scalar/bcm/sleep/wake)=%u/%u/%u/%u\n",
-		n, psyche_repeats[n], img->ret, img->flush.batch_err, cache->nr,
-		bcms->nr, bcms->pending, bcms->busy, img->sleep.nr, img->wake.nr,
-		cache->overflow, bcms->overflow, img->sleep.overflow, img->wake.overflow);
-	for (i = 0; i < cache->nr; i++) {
-		const struct psyche_scalar *v = &cache->entries[i];
-		char name[9];
-
-		psyche_lookup(v->addr, name);
-		pr_info("psyche_scalar %s %#x sleep=%#x wake=%#x have=%u/%u transition=%u\n",
-			name, v->addr, v->sleep, v->wake, v->have_sleep,
-			v->have_wake, v->transition);
-	}
-	for (i = 0; i < bcms->nr; i++) {
-		const struct psyche_bcm *v = &bcms->entries[i];
-
-		pr_info("psyche_bcm %s %#x keep=%u mask=%#x amc=%llu/%llu wake=%llu/%llu sleep=%llu/%llu last_commit_err=%d commit_err_cnt=%u\n",
-			v->name, v->addr, v->keepalive, v->enable_mask,
-			v->x[0], v->y[0], v->x[1], v->y[1], v->x[2], v->y[2],
-			v->last_commit_err, v->commit_err_cnt);
-	}
-	for (i = 0; i < ARRAY_SIZE(img->pds.entries); i++) {
-		const struct psyche_pd *v = &img->pds.entries[i];
-
-		if (v->name)
-			pr_info("psyche_pd %s enabled=%u synced=%u corner=%u min=%u active=%u peer=%u sleep=%d\n",
-				v->name, v->enabled, v->synced, v->corner,
-				v->enable_corner, v->active_corner, v->peer_enabled, v->sleep);
-	}
-	psyche_print_group("SLEEP", &img->sleep);
-	psyche_print_group("WAKE", &img->wake);
-}
-
-static bool psyche_rsc_reject(struct rsc_drv *drv)
-{
-	bool count = drv == psyche_apps && pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
-	int ret;
-
-	if (count)
-		atomic_inc(&psyche_pre_off);
-	if (rpmh_rsc_ctrlr_is_busy(drv)) {
-		if (count)
-			atomic_inc(&psyche_busy);
-		return true;
-	}
-	if (count)
-		memset(&psyche_tmp, 0, sizeof(psyche_tmp));
-	ret = rpmh_flush(&drv->client, count ? &psyche_tmp.flush : NULL);
-	if (count && psyche_tmp.flush.sampled)
-		psyche_capture(drv, ret);
-	if (count)
-		atomic_inc(ret ? &psyche_err : &psyche_ok);
-	return ret != 0;
-}
-
-static int psyche_rsc_pm(struct notifier_block *nb, unsigned long event, void *data)
-{
-	if (event == PM_SUSPEND_PREPARE) {
-		atomic_set(&psyche_pre_off, 0);
-		atomic_set(&psyche_attempt_count, 0);
-		memset(psyche_attempts, 0, sizeof(psyche_attempts));
-		atomic_set(&psyche_busy, 0);
-		atomic_set(&psyche_ok, 0);
-		atomic_set(&psyche_err, 0);
-		psyche_nr = psyche_lost = psyche_dirty = psyche_reused = 0;
-		psyche_batch_err = 0;
-	} else if (event == PM_POST_SUSPEND) {
-		unsigned int i;
-
-		pr_info("psyche_rpmh solver_mode=%u pre_off=%d busy_rej=%d flush_ok=%d flush_err=%d\n",
-			psyche_solver, atomic_read(&psyche_pre_off), atomic_read(&psyche_busy),
-			atomic_read(&psyche_ok), atomic_read(&psyche_err));
-		if (atomic_read(&psyche_pre_off)) {
-			psyche_print_exec();
-			pr_info("psyche_rpmh dirty_flushes=%u reused_flushes=%u batch_err=%d n=%u overflow=%u\n",
-				psyche_dirty, psyche_reused, psyche_batch_err,
-				psyche_nr, psyche_lost);
-			for (i = 0; i < psyche_nr; i++)
-				psyche_print_image(&psyche_images[i], i);
-		}
-	}
-	return NOTIFY_OK;
-}
-
 /**
  * rpmh_rsc_cpu_pm_callback() - Check if any of the AMCs are busy.
  * @nfb:    Pointer to the notifier block in struct rsc_drv.
@@ -1242,7 +893,7 @@ static int rpmh_rsc_cpu_pm_callback(struct notifier_block *nfb,
 	 * CPU.
 	 */
 	if (spin_trylock(&drv->lock)) {
-		if (psyche_rsc_reject(drv))
+		if (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client))
 			ret = NOTIFY_BAD;
 		spin_unlock(&drv->lock);
 	} else {
@@ -1287,7 +938,7 @@ static int rpmh_rsc_pd_callback(struct notifier_block *nfb,
 
 	/* We don't need to lock as genpd on/off are serialized */
 	if ((action == GENPD_NOTIFY_PRE_OFF) &&
-	    psyche_rsc_reject(drv))
+	    (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client)))
 		return NOTIFY_BAD;
 
 	return NOTIFY_OK;
@@ -1475,13 +1126,6 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	if (ret && pdev->dev.pm_domain) {
 		dev_pm_genpd_remove_notifier(&pdev->dev);
 		pm_runtime_disable(&pdev->dev);
-	}
-
-	if (!ret && of_machine_is_compatible("xiaomi,psyche") &&
-	    !strcmp(drv->name, "apps_rsc")) {
-		psyche_solver = solver_config;
-		psyche_apps = drv;
-		pm_notifier(psyche_rsc_pm, 0);
 	}
 
 	return ret;

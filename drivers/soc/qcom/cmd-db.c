@@ -13,11 +13,9 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
-#include <linux/string.h>
 #include <linux/types.h>
 
 #include <soc/qcom/cmd-db.h>
-#include "psyche-rpmh.h"
 
 #define NUM_PRIORITY		2
 #define MAX_SLV_ID		8
@@ -246,35 +244,6 @@ bool cmd_db_match_resource_addr(u32 addr1, u32 addr2)
 	return false;
 }
 EXPORT_SYMBOL_GPL(cmd_db_match_resource_addr);
-
-/* Called only from PM_POST_SUSPEND. IDs in shared memory are eight bytes. */
-bool psyche_cmd_name(u32 addr, char *name)
-{
-	const struct entry_header *ent;
-	const struct rsc_hdr *rsc;
-	int i, j;
-
-	strscpy(name, "?", 9);
-	if (cmd_db_ready())
-		return false;
-
-	for (i = 0; i < MAX_SLV_ID; i++) {
-		rsc = &cmd_db_header->header[i];
-		if (!rsc->slv_id)
-			break;
-		if (le16_to_cpu(rsc->slv_id) != SLAVE_ID(addr))
-			continue;
-		ent = rsc_to_entry_header(rsc);
-		for (j = 0; j < le16_to_cpu(rsc->cnt); j++, ent++) {
-			if (!cmd_db_match_resource_addr(addr, le32_to_cpu(ent->addr)))
-				continue;
-			memcpy(name, ent->id, sizeof(ent->id));
-			name[sizeof(ent->id)] = '\0';
-			return SLAVE_ID(addr) == CMD_DB_HW_BCM;
-		}
-	}
-	return SLAVE_ID(addr) == CMD_DB_HW_BCM;
-}
 
 /**
  * cmd_db_read_slave_id - Get the slave ID for a given resource address

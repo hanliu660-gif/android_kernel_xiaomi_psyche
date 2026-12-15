@@ -167,7 +167,7 @@ static int mhi_debugfs_devices_show(struct seq_file *m, void *d)
 	return 0;
 }
 
-static int mhi_debugfs_regdump_show(struct seq_file *m, void *d)
+static int __mhi_debugfs_regdump_show(struct seq_file *m, void *d)
 {
 	struct mhi_controller *mhi_cntrl = m->private;
 	enum mhi_state state;
@@ -229,6 +229,24 @@ static int mhi_debugfs_regdump_show(struct seq_file *m, void *d)
 	return 0;
 }
 
+static int mhi_debugfs_regdump_show(struct seq_file *m, void *d)
+{
+	struct mhi_controller *c = m->private;
+	int ret;
+
+	if (!psyche_mission_enabled(c))
+		return __mhi_debugfs_regdump_show(m, d);
+
+	if (mutex_lock_interruptible(&c->pm_mutex))
+		return -ERESTARTSYS;
+	if (!MHI_REG_ACCESS_VALID(READ_ONCE(c->pm_state)))
+		ret = -EIO;
+	else
+		ret = __mhi_debugfs_regdump_show(m, d);
+	mutex_unlock(&c->pm_mutex);
+	return ret;
+}
+
 static int mhi_debugfs_device_wake_show(struct seq_file *m, void *d)
 {
 	struct mhi_controller *mhi_cntrl = m->private;
@@ -246,9 +264,9 @@ static int mhi_debugfs_device_wake_show(struct seq_file *m, void *d)
 	return 0;
 }
 
-static ssize_t mhi_debugfs_device_wake_write(struct file *file,
-					     const char __user *ubuf,
-					     size_t count, loff_t *ppos)
+static ssize_t __mhi_debugfs_device_wake_write(struct file *file,
+					       const char __user *ubuf,
+					       size_t count, loff_t *ppos)
 {
 	struct seq_file	*m = file->private_data;
 	struct mhi_controller *mhi_cntrl = m->private;
@@ -267,6 +285,26 @@ static ssize_t mhi_debugfs_device_wake_write(struct file *file,
 	}
 
 	return ret ? ret : count;
+}
+
+static ssize_t mhi_debugfs_device_wake_write(struct file *file,
+					     const char __user *ubuf,
+					     size_t count, loff_t *ppos)
+{
+	struct mhi_controller *c = ((struct seq_file *)file->private_data)->private;
+	ssize_t ret;
+
+	if (!psyche_mission_enabled(c))
+		return __mhi_debugfs_device_wake_write(file, ubuf, count, ppos);
+
+	if (mutex_lock_interruptible(&c->pm_mutex))
+		return -ERESTARTSYS;
+	if (!MHI_REG_ACCESS_VALID(READ_ONCE(c->pm_state)))
+		ret = -EIO;
+	else
+		ret = __mhi_debugfs_device_wake_write(file, ubuf, count, ppos);
+	mutex_unlock(&c->pm_mutex);
+	return ret;
 }
 
 static int mhi_debugfs_timeout_ms_show(struct seq_file *m, void *d)

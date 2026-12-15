@@ -9,87 +9,15 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-#include <linux/spinlock.h>
-#include <linux/string.h>
 
 #include <soc/qcom/rpmh.h>
 #include <soc/qcom/tcs.h>
 
 #include "bcm-voter.h"
 #include "icc-rpmh.h"
-#include "../../soc/qcom/psyche-rpmh.h"
 
 static LIST_HEAD(bcm_voters);
 static DEFINE_MUTEX(bcm_voter_lock);
-
-/* One APPS voter on psyche. Never hold this lock across RPMh submissions. */
-static bool psyche_track_bcms;
-static DEFINE_RAW_SPINLOCK(psyche_bcm_lock);
-static struct psyche_bcms psyche_shadow;
-
-static void psyche_track_vote(const struct qcom_icc_bcm *bcm, u64 *touched)
-{
-	struct psyche_bcm *v;
-	unsigned long flags;
-	unsigned int i;
-
-	BUILD_BUG_ON(ARRAY_SIZE(psyche_shadow.entries) > 64);
-	/* SM8250 uses the first three of the generic ICC buckets. */
-	BUILD_BUG_ON(QCOM_ICC_BUCKET_AMC != 0 || QCOM_ICC_BUCKET_WAKE != 1 ||
-		     QCOM_ICC_BUCKET_SLEEP != 2);
-	raw_spin_lock_irqsave(&psyche_bcm_lock, flags);
-	for (i = 0; i < psyche_shadow.nr; i++)
-		if (psyche_shadow.entries[i].addr == bcm->addr)
-			break;
-	if (i == ARRAY_SIZE(psyche_shadow.entries)) {
-		psyche_shadow.overflow++;
-		goto unlock;
-	}
-	v = &psyche_shadow.entries[i];
-	if (i == psyche_shadow.nr) {
-		psyche_shadow.nr++;
-		strscpy(v->name, bcm->name, sizeof(v->name));
-		v->addr = bcm->addr;
-		v->enable_mask = bcm->enable_mask;
-		v->keepalive = bcm->keepalive;
-	}
-	memcpy(v->x, bcm->vote_x, sizeof(v->x));
-	memcpy(v->y, bcm->vote_y, sizeof(v->y));
-	if (!*touched)
-		psyche_shadow.pending++;
-	*touched |= BIT_ULL(i);
-unlock:
-	raw_spin_unlock_irqrestore(&psyche_bcm_lock, flags);
-}
-
-static void psyche_track_result(u64 touched, int ret)
-{
-	unsigned long flags;
-
-	raw_spin_lock_irqsave(&psyche_bcm_lock, flags);
-	while (touched) {
-		unsigned int i = __ffs64(touched);
-		struct psyche_bcm *v = &psyche_shadow.entries[i];
-
-		v->last_commit_err = ret;
-		if (ret)
-			v->commit_err_cnt++;
-		touched &= touched - 1;
-	}
-	psyche_shadow.pending--;
-	raw_spin_unlock_irqrestore(&psyche_bcm_lock, flags);
-}
-
-void psyche_bcm_snapshot(struct psyche_bcms *out)
-{
-	/* Do not wait for another CPU from the last-man-off callback. */
-	if (!raw_spin_trylock(&psyche_bcm_lock)) {
-		out->busy = true;
-		return;
-	}
-	*out = psyche_shadow;
-	raw_spin_unlock(&psyche_bcm_lock);
-}
 
 /**
  * struct bcm_voter - Bus Clock Manager voter
@@ -347,7 +275,6 @@ EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_add);
  */
 int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 {
-	u64 touched = 0;
 	struct qcom_icc_bcm *bcm;
 	struct qcom_icc_bcm *bcm_tmp;
 	int commit_idx[MAX_VCD + 1];
@@ -363,8 +290,6 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 			bcm_aggregate_mask(bcm);
 		else
 			bcm_aggregate(bcm);
-		if (unlikely(READ_ONCE(psyche_track_bcms)))
-			psyche_track_vote(bcm, &touched);
 	}
 
 	/*
@@ -406,12 +331,9 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 		if (bcm->vote_x[QCOM_ICC_BUCKET_WAKE] !=
 		    bcm->vote_x[QCOM_ICC_BUCKET_SLEEP] ||
 		    bcm->vote_y[QCOM_ICC_BUCKET_WAKE] !=
-		    bcm->vote_y[QCOM_ICC_BUCKET_SLEEP]) {
-			/* Includes unchanged BCMs replayed in the new batch. */
-			if (unlikely(READ_ONCE(psyche_track_bcms)))
-				psyche_track_vote(bcm, &touched);
+		    bcm->vote_y[QCOM_ICC_BUCKET_SLEEP])
 			list_add_tail(&bcm->list, &voter->commit_list);
-		} else
+		else
 			list_del_init(&bcm->ws_list);
 	}
 
@@ -439,8 +361,6 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 out:
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
 		list_del_init(&bcm->list);
-	if (touched)
-		psyche_track_result(touched, ret);
 
 	mutex_unlock(&voter->lock);
 	return ret;
@@ -455,9 +375,6 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 	voter = devm_kzalloc(&pdev->dev, sizeof(*voter), GFP_KERNEL);
 	if (!voter)
 		return -ENOMEM;
-
-	if (of_machine_is_compatible("xiaomi,psyche"))
-		WRITE_ONCE(psyche_track_bcms, true);
 
 	voter->dev = &pdev->dev;
 	voter->np = np;

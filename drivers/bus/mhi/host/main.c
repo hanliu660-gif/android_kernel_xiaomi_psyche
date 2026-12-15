@@ -16,14 +16,47 @@
 #ifndef __GENKSYMS__
 #include <linux/of.h>
 #include <linux/pci.h>
+#include <linux/suspend.h>
 #endif
 #include <linux/slab.h>
+#include "../../../soc/qcom/psyche-pcie.h"
 #include "internal.h"
 #include "trace.h"
+
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+/* Drain in-flight SDX55M accesses, including callers outside the PM worker. */
+static DEFINE_RAW_SPINLOCK(psyche_bar_lock);
+static struct mhi_controller *psyche_bar_owner;
+static bool psyche_bar_blocked;
+
+static void psyche_mission_track(struct mhi_controller *c)
+{
+	guard(raw_spinlock_irqsave)(&psyche_bar_lock);
+	WRITE_ONCE(psyche_bar_owner, c);
+	if (!c)
+		psyche_bar_blocked = false;
+}
+
+void psyche_mission_bar(struct mhi_controller *c, bool block)
+{
+	lockdep_assert_held(&c->pm_mutex);
+	guard(raw_spinlock_irqsave)(&psyche_bar_lock);
+	if (psyche_bar_owner == c)
+		WRITE_ONCE(psyche_bar_blocked, block);
+}
+#endif
 
 int __must_check mhi_read_reg(struct mhi_controller *mhi_cntrl,
 			      void __iomem *base, u32 offset, u32 *out)
 {
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	if (unlikely(READ_ONCE(psyche_bar_owner) == mhi_cntrl)) {
+		guard(raw_spinlock_irqsave)(&psyche_bar_lock);
+		if (psyche_bar_blocked)
+			return -ENOLINK;
+		return mhi_cntrl->read_reg(mhi_cntrl, base + offset, out);
+	}
+#endif
 	return mhi_cntrl->read_reg(mhi_cntrl, base + offset, out);
 }
 
@@ -68,6 +101,14 @@ int __must_check mhi_poll_reg_field(struct mhi_controller *mhi_cntrl,
 void mhi_write_reg(struct mhi_controller *mhi_cntrl, void __iomem *base,
 		   u32 offset, u32 val)
 {
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	if (unlikely(READ_ONCE(psyche_bar_owner) == mhi_cntrl)) {
+		guard(raw_spinlock_irqsave)(&psyche_bar_lock);
+		if (!psyche_bar_blocked)
+			mhi_cntrl->write_reg(mhi_cntrl, base + offset, val);
+		return;
+	}
+#endif
 	mhi_cntrl->write_reg(mhi_cntrl, base + offset, val);
 }
 
@@ -137,12 +178,484 @@ void mhi_ring_cmd_db(struct mhi_controller *mhi_cntrl, struct mhi_cmd *mhi_cmd)
 
 static void psyche_mhi_er_poll_kick(struct mhi_controller *mhi_cntrl);
 
-void mhi_ring_chan_db(struct mhi_controller *mhi_cntrl,
-		      struct mhi_chan *mhi_chan)
+static DEFINE_SPINLOCK(psyche_sfr_lock);
+static struct mhi_controller *psyche_sfr_owner;
+static char *psyche_sfr_buf;
+static dma_addr_t psyche_sfr_dma;
+static bool psyche_sfr_logged;
+static bool psyche_sfr_ready;
+#define PSYCHE_MHI_SFR_LEN 4096
+#define PSYCHE_MHI_CMD_SFR_CFG 0x49
+
+static bool psyche_sfr_copy(struct mhi_controller *c, char *dst, size_t len,
+			    u8 hdr[4], bool *first_log)
+{
+	size_t copy_len;
+
+	if (len)
+		dst[0] = '\0';
+	if (hdr)
+		memset(hdr, 0, 4);
+	if (first_log)
+		*first_log = false;
+
+	guard(spinlock_irqsave)(&psyche_sfr_lock);
+	if (!psyche_sfr_ready || psyche_sfr_owner != c || !psyche_sfr_buf ||
+	    !READ_ONCE(psyche_sfr_buf[0]))
+		return false;
+
+	/* Order payload reads after observing the non-zero first SFR byte. */
+	dma_rmb();
+	if (hdr)
+		memcpy(hdr, psyche_sfr_buf, 4);
+	if (len > 1) {
+		copy_len = min_t(size_t, len - 1, PSYCHE_MHI_SFR_LEN - 1);
+		memcpy(dst, psyche_sfr_buf, copy_len);
+		dst[copy_len] = '\0';
+	}
+	if (first_log && !psyche_sfr_logged) {
+		psyche_sfr_logged = true;
+		*first_log = true;
+	}
+	return true;
+}
+
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+struct psyche_db {
+	struct work_struct work;
+	void __iomem *addr;
+	dma_addr_t val;
+	u32 gen;
+	u32 pending_gen;
+	bool pending;
+	bool deferred_loss;
+};
+
+/* One PCIe2 endpoint. Registration owns the queue until its last flush. */
+static DEFINE_MUTEX(efs_owner_lock);
+static DEFINE_SPINLOCK(efs_lock);
+static struct psyche_db efs_db[2];
+static struct workqueue_struct *efs_wq;
+static struct mhi_controller *efs_owner;
+static bool efs_stopped;
+static atomic_t psyche_fatal_latched = ATOMIC_INIT(0);
+static atomic_t psyche_fatal_logged = ATOMIC_INIT(0);
+
+static noinline bool psyche_runtime_fatal(struct mhi_controller *c, int hw_ee);
+static void psyche_runtime_fatal_fn(struct work_struct *work);
+static DECLARE_WORK(psyche_runtime_fatal_work, psyche_runtime_fatal_fn);
+
+static void psyche_efs_write_locked(struct mhi_controller *c,
+				    struct psyche_db *db)
+{
+	lockdep_assert_held(&efs_lock);
+	mhi_write_db(c, db->addr, db->val);
+	db->pending = false;
+}
+
+static void psyche_db_worker(struct work_struct *work)
+{
+	struct psyche_db *db = container_of(work, struct psyche_db, work);
+	struct mhi_controller *c = READ_ONCE(efs_owner);
+	bool link_down = false;
+	struct mhi_chan *ch;
+	u32 before = U32_MAX, after = U32_MAX, wait = 0, gen;
+	bool need_l0, pending;
+	int ret = 0;
+
+	if (!c)
+		return;
+
+	ch = &c->mhi_chan[10 + (db - efs_db)];
+	scoped_guard(spinlock_irqsave, &efs_lock) {
+		pending = db->pending && !efs_stopped;
+		gen = db->pending_gen;
+	}
+	if (!pending)
+		return;
+
+	need_l0 = psyche_l0_db_mode() == 1;
+	if (need_l0) {
+		ret = psyche_pcie2_l0_acquire(&before, &after, &wait);
+		if (ret == -ENOLINK) {
+			dev_err_ratelimited(c->cntrl_dev,
+					    "chan=%u L0 link lost ltssm=%#x->%#x wait_us=%u\n",
+					    ch->chan, before, after, wait);
+			psyche_runtime_fatal(c, -ENOLINK);
+			return;
+		}
+		if (ret) {
+			dev_err_ratelimited(c->cntrl_dev,
+					    "chan=%u L0 error=%d ltssm=%#x->%#x wait_us=%u\n",
+					    ch->chan, ret, before, after, wait);
+			msleep(20);
+		}
+	}
+
+	read_lock_bh(&c->pm_lock);
+	read_lock_irq(&ch->lock);
+	scoped_guard(spinlock, &efs_lock) {
+		if (db->pending && !efs_stopped &&
+		    MHI_DB_ACCESS_VALID(c) && !READ_ONCE(psyche_bar_blocked)) {
+			if (ch->ch_state != MHI_CH_STATE_ENABLED ||
+			    db->pending_gen != db->gen) {
+				db->pending = false;
+			} else if (gen != db->gen) {
+				/* Channel was reprepared; handle the new gen cleanly. */
+				queue_work(efs_wq, work);
+			} else if (!ret) {
+				if (!need_l0) {
+					before = psyche_pcie2_ltssm();
+					after = before;
+				}
+				if (need_l0 ? !psyche_pcie2_link_ready() :
+					      before == U32_MAX) {
+					db->pending = false;
+					link_down = true;
+				} else {
+					psyche_efs_write_locked(c, db);
+				}
+			} else {
+				queue_work(efs_wq, work);
+			}
+		}
+	}
+	read_unlock_irq(&ch->lock);
+	read_unlock_bh(&c->pm_lock);
+
+	if (need_l0 && !ret)
+		psyche_pcie2_l0_release();
+	if (link_down)
+		psyche_runtime_fatal(c, -ENOLINK);
+}
+
+static void psyche_efs_submit(struct mhi_controller *c, struct mhi_chan *ch,
+			      bool posting)
+{
+	struct psyche_db *db = &efs_db[ch->chan - 10];
+	struct mhi_ring *ring = &ch->tre_ring;
+	u32 state;
+
+	/*
+	 * Caller holds pm_lock (read) and ch->lock (read or write).
+	 * Serialize WP publication, mode changes and the final pair of writes.
+	 */
+	guard(spinlock_irqsave)(&efs_lock);
+	if (ch->ch_state != MHI_CH_STATE_ENABLED || !ring->base || !ring->ctxt_wp)
+		return;
+
+	db->addr = ring->db_addr;
+	db->val = ring->iommu_base + (ring->wp - ring->base);
+	/* Ensure TRE writes are visible before publishing the context WP. */
+	dma_wmb();
+	*ring->ctxt_wp = cpu_to_le64(db->val);
+	/* Ensure ctxt_wp is visible before ringing or deferring the doorbell. */
+	dma_wmb();
+	ch->db_cfg.db_val = db->val;
+	db->pending_gen = db->gen;
+	db->pending = true;
+	if (efs_stopped || READ_ONCE(psyche_bar_blocked))
+		return;
+	if (psyche_l0_db_mode() == 1) {
+		queue_work(efs_wq, &db->work);
+		return;
+	}
+
+	state = psyche_pcie2_ltssm();
+	if (state == U32_MAX) {
+		db->pending = false;
+		if ((c->pm_state == MHI_PM_M0 || c->pm_state == MHI_PM_M2) &&
+		    c->ee == MHI_EE_AMSS) {
+			scoped_guard(raw_spinlock_irqsave, &psyche_bar_lock)
+				WRITE_ONCE(psyche_bar_blocked, true);
+			atomic_set(&psyche_fatal_latched, 1);
+			if (posting)
+				db->deferred_loss = true;
+			queue_work(system_unbound_wq, &psyche_runtime_fatal_work);
+		}
+		return;
+	}
+	psyche_efs_write_locked(c, db);
+}
+
+int psyche_efs_init(struct mhi_controller *c)
+{
+	int i;
+
+	if (!c->name || strcmp(c->name, "qcom-sdx55m") ||
+	    !of_machine_is_compatible("xiaomi,psyche"))
+		return 0;
+
+	guard(mutex)(&efs_owner_lock);
+	if (efs_owner)
+		return -EBUSY;
+
+	efs_wq = alloc_ordered_workqueue("psyche_mhi_db", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	if (!efs_wq)
+		return -ENOMEM;
+
+	efs_stopped = false;
+	for (i = 0; i < ARRAY_SIZE(efs_db); i++) {
+		INIT_WORK(&efs_db[i].work, psyche_db_worker);
+		efs_db[i].pending = false;
+		efs_db[i].gen = 0;
+		efs_db[i].pending_gen = 0;
+		efs_db[i].deferred_loss = false;
+	}
+	atomic_set(&psyche_fatal_latched, 0);
+	atomic_set(&psyche_fatal_logged, 0);
+	psyche_mission_track(c);
+	WRITE_ONCE(efs_owner, c);
+	return 0;
+}
+
+void psyche_efs_reset(struct mhi_controller *c, unsigned int chan)
+{
+	struct mhi_chan *ch;
+	unsigned long flags;
+
+	if (c != READ_ONCE(efs_owner) || (chan != 10 && chan != 11))
+		return;
+
+	ch = &c->mhi_chan[chan];
+	write_lock_irqsave(&ch->lock, flags);
+	scoped_guard(spinlock, &efs_lock) {
+		efs_db[chan - 10].gen++;
+		efs_db[chan - 10].pending = false;
+	}
+	write_unlock_irqrestore(&ch->lock, flags);
+}
+
+void psyche_efs_stop(struct mhi_controller *c, bool disable)
+{
+	int i;
+
+	if (c != READ_ONCE(efs_owner))
+		return;
+
+	scoped_guard(spinlock_irqsave, &efs_lock) {
+		efs_stopped = true;
+		if (disable) {
+			efs_db[0].pending = false;
+			efs_db[1].pending = false;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(efs_db); i++) {
+		if (disable)
+			cancel_work_sync(&efs_db[i].work);
+		else
+			flush_work(&efs_db[i].work);
+	}
+}
+
+static void psyche_efs_replay_chan(struct mhi_controller *c, unsigned int idx,
+				   bool *link_down)
+{
+	struct psyche_db *db = &efs_db[idx];
+	struct mhi_chan *ch = &c->mhi_chan[10 + idx];
+	u32 state;
+
+	read_lock_irq(&ch->lock);
+	spin_lock(&efs_lock);
+	if (!db->pending || efs_stopped || READ_ONCE(psyche_bar_blocked))
+		goto out;
+	if (ch->ch_state != MHI_CH_STATE_ENABLED || db->pending_gen != db->gen) {
+		db->pending = false;
+		goto out;
+	}
+	if (psyche_l0_db_mode() == 1) {
+		queue_work(efs_wq, &db->work);
+		goto out;
+	}
+
+	state = psyche_pcie2_ltssm();
+	if (state == U32_MAX) {
+		db->pending = false;
+		*link_down = true;
+	} else {
+		psyche_efs_write_locked(c, db);
+	}
+out:
+	spin_unlock(&efs_lock);
+	read_unlock_irq(&ch->lock);
+}
+
+void psyche_efs_start(struct mhi_controller *c, bool replay)
+{
+	bool link_down = false;
+	int i;
+
+	if (c != READ_ONCE(efs_owner))
+		return;
+
+	if (!replay) {
+		/* M3_EXIT and POR publish current ring positions on entry to M0. */
+		guard(spinlock_irqsave)(&efs_lock);
+		if (!MHI_PM_IN_ERROR_STATE(c->pm_state) &&
+		    !READ_ONCE(psyche_bar_blocked) &&
+		    !atomic_read(&psyche_fatal_latched))
+			efs_stopped = false;
+		return;
+	}
+
+	read_lock_bh(&c->pm_lock);
+	if (MHI_PM_IN_ERROR_STATE(c->pm_state) ||
+	    READ_ONCE(psyche_bar_blocked) ||
+	    atomic_read(&psyche_fatal_latched)) {
+		read_unlock_bh(&c->pm_lock);
+		return;
+	}
+
+	scoped_guard(spinlock_irqsave, &efs_lock)
+		efs_stopped = false;
+
+	if (MHI_DB_ACCESS_VALID(c)) {
+		for (i = 0; i < ARRAY_SIZE(efs_db); i++)
+			psyche_efs_replay_chan(c, i, &link_down);
+	}
+	read_unlock_bh(&c->pm_lock);
+
+	if (link_down)
+		psyche_runtime_fatal(c, -ENOLINK);
+}
+
+bool psyche_runtime_fatal_active(struct mhi_controller *c)
+{
+	return c == READ_ONCE(efs_owner) &&
+	       (atomic_read(&psyche_fatal_latched) || READ_ONCE(psyche_bar_blocked));
+}
+
+void psyche_runtime_fatal_flush(struct mhi_controller *c)
+{
+	if (c != READ_ONCE(efs_owner))
+		return;
+
+	flush_work(&psyche_runtime_fatal_work);
+}
+
+static noinline void psyche_runtime_fatal_log_once(struct mhi_controller *c,
+						   int hw_ee)
+{
+	char sfr_copy[257];
+
+	if (atomic_cmpxchg(&psyche_fatal_logged, 0, 1))
+		return;
+
+	psyche_sfr_copy(c, sfr_copy, sizeof(sfr_copy), NULL, NULL);
+	dev_err(c->cntrl_dev, "runtime link lost hw_ee=%d reason=%.256s\n", hw_ee, sfr_copy);
+}
+
+static void psyche_runtime_fatal_fn(struct work_struct *work)
+{
+	struct mhi_controller *c = READ_ONCE(efs_owner);
+	unsigned long flags;
+	int i;
+
+	if (!c)
+		return;
+
+	atomic_set(&psyche_fatal_latched, 1);
+	write_lock_irqsave(&c->pm_lock, flags);
+	scoped_guard(raw_spinlock_irqsave, &psyche_bar_lock)
+		WRITE_ONCE(psyche_bar_blocked, true);
+	if (!MHI_PM_IN_FATAL_STATE(c->pm_state) &&
+	    c->pm_state != MHI_PM_DISABLE) {
+		psyche_mhi_fast_reset_locked(c);
+		WRITE_ONCE(c->pm_state, MHI_PM_LD_ERR_FATAL_DETECT);
+		c->ee = MHI_EE_DISABLE_TRANSITION;
+		c->dev_state = MHI_STATE_RESET;
+	}
+	write_unlock_irqrestore(&c->pm_lock, flags);
+	wake_up_all(&c->state_event);
+	psyche_runtime_fatal_log_once(c, -ENOLINK);
+
+	psyche_efs_stop(c, true);
+	psyche_mhi_er_poll_stop(c);
+
+	for (i = 0; i < c->total_ev_rings; i++)
+		if (!c->mhi_event[i].offload_ev)
+			tasklet_disable(&c->mhi_event[i].task);
+
+	psyche_mission_quiesce(c->cntrl_dev);
+
+	for (i = 0; i < c->total_ev_rings; i++)
+		if (!c->mhi_event[i].offload_ev)
+			tasklet_enable(&c->mhi_event[i].task);
+
+	dev_err(c->cntrl_dev,
+		"runtime fatal hardware DMA quiesced, BAR remains blocked\n");
+}
+
+void psyche_efs_destroy(struct mhi_controller *c)
+{
+	guard(mutex)(&efs_owner_lock);
+	if (c != READ_ONCE(efs_owner))
+		return;
+
+	psyche_mhi_er_poll_stop(c);
+	psyche_efs_stop(c, true);
+	flush_work(&psyche_runtime_fatal_work);
+	psyche_mhi_fast_reset(c);
+	psyche_mhi_sfr_free(c);
+	WRITE_ONCE(efs_owner, NULL);
+	atomic_set(&psyche_fatal_latched, 0);
+	atomic_set(&psyche_fatal_logged, 0);
+	destroy_workqueue(efs_wq);
+	psyche_mission_track(NULL);
+}
+
+void psyche_efs_m0(struct mhi_controller *c)
+{
+	bool link_down = false;
+	int i;
+
+	if (c != READ_ONCE(efs_owner))
+		return;
+
+	scoped_guard(spinlock_irqsave, &efs_lock) {
+		for (i = 0; i < ARRAY_SIZE(efs_db); i++) {
+			link_down |= efs_db[i].deferred_loss;
+			efs_db[i].deferred_loss = false;
+		}
+	}
+	if (link_down)
+		psyche_runtime_fatal(c, -ENOLINK);
+}
+
+bool psyche_efs_busy(struct mhi_controller *c)
+{
+	bool busy = false;
+	int i;
+
+	if (c != READ_ONCE(efs_owner))
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(efs_db); i++) {
+		if (work_busy(&efs_db[i].work))
+			return true;
+	}
+
+	scoped_guard(spinlock_irqsave, &efs_lock) {
+		if (!efs_stopped)
+			busy = true;
+	}
+	return busy;
+}
+#endif
+
+static void __mhi_ring_chan_db(struct mhi_controller *mhi_cntrl,
+			       struct mhi_chan *mhi_chan, bool posting)
 {
 	struct mhi_ring *ring = &mhi_chan->tre_ring;
 	dma_addr_t db;
 
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	if (mhi_cntrl == READ_ONCE(efs_owner) && (mhi_chan->chan == 10 || mhi_chan->chan == 11)) {
+		psyche_efs_submit(mhi_cntrl, mhi_chan, posting);
+		psyche_mhi_er_poll_kick(mhi_cntrl);
+		return;
+	}
+#endif
 	db = ring->iommu_base + (ring->wp - ring->base);
 
 	/*
@@ -155,6 +668,12 @@ void mhi_ring_chan_db(struct mhi_controller *mhi_cntrl,
 	mhi_chan->db_cfg.process_db(mhi_cntrl, &mhi_chan->db_cfg,
 				    ring->db_addr, db);
 	psyche_mhi_er_poll_kick(mhi_cntrl);
+}
+
+void mhi_ring_chan_db(struct mhi_controller *mhi_cntrl,
+		      struct mhi_chan *mhi_chan)
+{
+	__mhi_ring_chan_db(mhi_cntrl, mhi_chan, true);
 }
 
 enum mhi_ee_type mhi_get_exec_env(struct mhi_controller *mhi_cntrl)
@@ -280,6 +799,285 @@ static bool is_valid_ring_ptr(struct mhi_ring *ring, dma_addr_t addr)
 	return addr >= ring->iommu_base && addr < ring->iommu_base + ring->len &&
 			!(addr & (sizeof(struct mhi_ring_element) - 1));
 }
+
+struct psyche_fast_pm {
+	raw_spinlock_t lock;
+	struct mhi_controller *owner;
+	enum mhi_pm_state saved_pm;
+	enum mhi_state saved_dev;
+	bool saved_wake_set;
+	bool tx_blocked;
+	bool prepared;
+	bool wake_pending;
+	bool events_pending;
+};
+
+static struct psyche_fast_pm psyche_fast = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(psyche_fast.lock),
+};
+
+void psyche_mhi_hard_wake(struct mhi_controller *mhi_cntrl)
+{
+	if (mhi_cntrl && mhi_cntrl->mhi_dev) {
+		struct device *dev = &mhi_cntrl->mhi_dev->dev;
+
+		pm_wakeup_dev_event(dev, 0, true);
+		if (!device_may_wakeup(dev))
+			pm_system_wakeup();
+	} else {
+		pm_system_wakeup();
+	}
+}
+
+void psyche_mhi_fast_begin(struct mhi_controller *mhi_cntrl)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+	WRITE_ONCE(psyche_fast.owner, mhi_cntrl);
+	WRITE_ONCE(psyche_fast.tx_blocked, true);
+	/* Pairs with smp_load_acquire() in psyche_mhi_fast_is_prepared(). */
+	smp_store_release(&psyche_fast.prepared, false);
+	psyche_fast.wake_pending = false;
+	psyche_fast.events_pending = false;
+	raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+}
+
+void psyche_mhi_fast_commit(struct mhi_controller *mhi_cntrl,
+			    enum mhi_pm_state saved_pm,
+			    enum mhi_state saved_dev,
+			    bool saved_wake_set)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+	WRITE_ONCE(psyche_fast.owner, mhi_cntrl);
+	psyche_fast.saved_pm = saved_pm;
+	psyche_fast.saved_dev = saved_dev;
+	psyche_fast.saved_wake_set = saved_wake_set;
+	WRITE_ONCE(psyche_fast.tx_blocked, true);
+	/* Publish owner/state before marking fast-suspend active for IRQs. */
+	smp_store_release(&psyche_fast.prepared, true);
+	raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+}
+
+void psyche_mhi_fast_reset_locked(struct mhi_controller *mhi_cntrl)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+	if (psyche_fast.owner == mhi_cntrl) {
+		/* Pairs with smp_load_acquire() in psyche_mhi_fast_is_prepared(). */
+		smp_store_release(&psyche_fast.prepared, false);
+		WRITE_ONCE(psyche_fast.tx_blocked, false);
+		psyche_fast.wake_pending = false;
+		psyche_fast.events_pending = false;
+		psyche_fast.saved_pm = MHI_PM_DISABLE;
+		psyche_fast.saved_dev = MHI_STATE_RESET;
+		psyche_fast.saved_wake_set = false;
+		WRITE_ONCE(psyche_fast.owner, NULL);
+	}
+	raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+}
+
+void psyche_mhi_fast_reset(struct mhi_controller *mhi_cntrl)
+{
+	psyche_mhi_fast_reset_locked(mhi_cntrl);
+}
+
+bool psyche_mhi_fast_is_prepared(struct mhi_controller *mhi_cntrl)
+{
+	/* Pairs with smp_store_release() in psyche_mhi_fast_commit(). */
+	return smp_load_acquire(&psyche_fast.prepared) &&
+	       READ_ONCE(psyche_fast.owner) == mhi_cntrl;
+}
+
+bool psyche_mhi_fast_tx_blocked(struct mhi_controller *mhi_cntrl)
+{
+	unsigned long flags;
+	bool blocked;
+
+	if (likely(READ_ONCE(psyche_fast.owner) != mhi_cntrl ||
+		   !READ_ONCE(psyche_fast.tx_blocked)))
+		return false;
+
+	raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+	blocked = psyche_fast.owner == mhi_cntrl && psyche_fast.tx_blocked;
+	raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+	return blocked;
+}
+
+bool psyche_mhi_fast_wake_pending(struct mhi_controller *mhi_cntrl)
+{
+	unsigned long flags;
+	bool pending;
+
+	raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+	pending = psyche_fast.owner == mhi_cntrl &&
+		  (psyche_fast.wake_pending || psyche_fast.events_pending);
+	raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+	return pending;
+}
+
+void psyche_mhi_fast_mark_wake(struct mhi_controller *mhi_cntrl, bool events)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+	if (psyche_fast.owner == mhi_cntrl) {
+		psyche_fast.wake_pending = true;
+		if (events)
+			psyche_fast.events_pending = true;
+	}
+	raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+}
+
+bool psyche_mhi_fast_snapshot(struct mhi_controller *mhi_cntrl,
+			      enum mhi_pm_state *saved_pm,
+			      enum mhi_state *saved_dev)
+{
+	unsigned long flags;
+	bool ok;
+
+	raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+	ok = psyche_fast.owner == mhi_cntrl && psyche_fast.prepared;
+	if (ok) {
+		if (saved_pm)
+			*saved_pm = psyche_fast.saved_pm;
+		if (saved_dev)
+			*saved_dev = psyche_fast.saved_dev;
+	}
+	raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+	return ok;
+}
+
+static bool psyche_mhi_er_has_pending(struct mhi_controller *mhi_cntrl,
+				      struct mhi_event *mhi_event)
+{
+	struct mhi_ring *ev_ring = &mhi_event->ring;
+	struct mhi_event_ctxt *er_ctxt;
+	dma_addr_t ptr;
+
+	if (!mhi_cntrl->mhi_ctxt || !mhi_cntrl->mhi_ctxt->er_ctxt ||
+	    !ev_ring->base || mhi_event->er_index >= mhi_cntrl->total_ev_rings)
+		return false;
+
+	er_ctxt = &mhi_cntrl->mhi_ctxt->er_ctxt[mhi_event->er_index];
+	dma_rmb();
+	/* er_ctxt->rp is __packed __aligned(4); never use READ_ONCE() on it. */
+	ptr = le64_to_cpu(er_ctxt->rp);
+	return is_valid_ring_ptr(ev_ring, ptr) &&
+	       READ_ONCE(ev_ring->rp) != mhi_to_virtual(ev_ring, ptr);
+}
+
+bool psyche_mhi_has_pending_events(struct mhi_controller *mhi_cntrl)
+{
+	int i;
+
+	if (!mhi_cntrl->mhi_ctxt || !mhi_cntrl->mhi_ctxt->er_ctxt)
+		return false;
+
+	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
+		struct mhi_event *ev = &mhi_cntrl->mhi_event[i];
+
+		if (ev->offload_ev || !ev->ring.base)
+			continue;
+		if (psyche_mhi_er_has_pending(mhi_cntrl, ev))
+			return true;
+	}
+	return false;
+}
+
+bool psyche_mhi_ctrl_pending(struct mhi_controller *mhi_cntrl)
+{
+	int i;
+
+	if (!mhi_cntrl->mhi_ctxt || !mhi_cntrl->mhi_ctxt->er_ctxt)
+		return false;
+
+	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
+		struct mhi_event *ev = &mhi_cntrl->mhi_event[i];
+
+		if (ev->offload_ev || !ev->ring.base || ev->data_type != MHI_ER_CTRL)
+			continue;
+		if (psyche_mhi_er_has_pending(mhi_cntrl, ev))
+			return true;
+	}
+	return false;
+}
+
+void psyche_mhi_replay_events(struct mhi_controller *mhi_cntrl)
+{
+	int i;
+
+	if (!mhi_cntrl->mhi_ctxt || !mhi_cntrl->mhi_ctxt->er_ctxt)
+		return;
+
+	dma_rmb();
+	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
+		struct mhi_event *ev = &mhi_cntrl->mhi_event[i];
+
+		if (ev->offload_ev || !ev->ring.base || ev->data_type != MHI_ER_CTRL)
+			continue;
+		mhi_irq_handler(0, ev);
+	}
+	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
+		struct mhi_event *ev = &mhi_cntrl->mhi_event[i];
+
+		if (ev->offload_ev || !ev->ring.base || ev->data_type == MHI_ER_CTRL)
+			continue;
+		mhi_irq_handler(0, ev);
+	}
+}
+
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+void psyche_mhi_fast_query(struct mhi_controller *c,
+			   struct psyche_fast_contract *out)
+{
+	unsigned long flags;
+	bool prepared, tx_blocked, wake_pending, events_pending;
+	bool saved_valid, efs_busy, ring_pending, fatal;
+	enum mhi_pm_state saved_pm, pm_state;
+	enum mhi_state saved_dev, dev_state;
+	int pending_pkts, dev_wake;
+
+	memset(out, 0, sizeof(*out));
+	if (!c)
+		return;
+
+	raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+	prepared = psyche_fast.owner == c && psyche_fast.prepared;
+	tx_blocked = psyche_fast.owner == c && psyche_fast.tx_blocked;
+	wake_pending = psyche_fast.owner == c && psyche_fast.wake_pending;
+	events_pending = psyche_fast.owner == c && psyche_fast.events_pending;
+	saved_pm = psyche_fast.saved_pm;
+	saved_dev = psyche_fast.saved_dev;
+	out->saved_wake_set = prepared ? psyche_fast.saved_wake_set :
+					 READ_ONCE(c->wake_set);
+	raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+
+	out->fast_active = prepared;
+	if (!prepared)
+		return;
+
+	pm_state = READ_ONCE(c->pm_state);
+	dev_state = READ_ONCE(c->dev_state);
+	pending_pkts = atomic_read(&c->pending_pkts);
+	dev_wake = atomic_read(&c->dev_wake);
+
+	saved_valid = (saved_pm == MHI_PM_M0 || saved_pm == MHI_PM_M2) &&
+		      (saved_dev == MHI_STATE_M0 || saved_dev == MHI_STATE_M2);
+	efs_busy = psyche_efs_busy(c);
+	ring_pending = psyche_mhi_has_pending_events(c);
+	fatal = psyche_runtime_fatal_active(c);
+
+	out->ready = tx_blocked && saved_valid && !wake_pending &&
+		     !events_pending && !efs_busy && !ring_pending && !fatal &&
+		     pm_state == MHI_PM_M3 &&
+		     dev_state == MHI_STATE_M3_FAST &&
+		     pending_pkts == 0 && dev_wake == 0;
+}
+#endif
 
 int mhi_destroy_device(struct device *dev, void *data)
 {
@@ -471,6 +1269,23 @@ irqreturn_t mhi_irq_handler(int irq_number, void *dev)
 	if (ev_ring->rp == dev_rp)
 		return IRQ_HANDLED;
 
+	if (unlikely(psyche_mhi_fast_is_prepared(mhi_cntrl))) {
+		unsigned long flags;
+		bool handled = false;
+
+		raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+		if (psyche_fast.owner == mhi_cntrl && psyche_fast.prepared) {
+			psyche_fast.events_pending = true;
+			psyche_fast.wake_pending = true;
+			handled = true;
+		}
+		raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+		if (handled) {
+			psyche_mhi_hard_wake(mhi_cntrl);
+			return IRQ_HANDLED;
+		}
+	}
+
 	/* For client managed event ring, notify pending data */
 	if (mhi_event->cl_manage) {
 		struct mhi_chan *mhi_chan = mhi_event->mhi_chan;
@@ -485,19 +1300,15 @@ irqreturn_t mhi_irq_handler(int irq_number, void *dev)
 	return IRQ_HANDLED;
 }
 
+/* Control lock nests outside the worker lock, including across cancellation. */
+static DEFINE_MUTEX(psyche_poll_control_lock);
+static DEFINE_SPINLOCK(psyche_poll_kick_lock);
 static DEFINE_MUTEX(psyche_mhi_poll_lock);
 static struct mhi_controller *psyche_poll_cntrl;
 static bool psyche_poll_paused;
-static bool psyche_trace_m3_exit;
-static unsigned int psyche_m3_exit_polls;
 static bool psyche_sbl_queued;
 static bool psyche_amss_queued;
 static bool psyche_link_lost_logged;
-static char *psyche_sfr_buf;
-static dma_addr_t psyche_sfr_dma;
-static bool psyche_sfr_logged;
-#define PSYCHE_MHI_SFR_LEN 4096
-#define PSYCHE_MHI_CMD_SFR_CFG 0x49
 static unsigned long psyche_sbl_seen_jiffies;
 static unsigned long psyche_amss_seen_jiffies;
 static unsigned long psyche_last_active_jiffies;
@@ -507,14 +1318,54 @@ static DECLARE_DELAYED_WORK(psyche_er_poll_work, psyche_mhi_er_poll_fn);
 
 static void psyche_mhi_er_poll_kick(struct mhi_controller *mhi_cntrl)
 {
-	if (READ_ONCE(psyche_poll_cntrl) == mhi_cntrl &&
-	    !READ_ONCE(psyche_poll_paused) &&
+	if (READ_ONCE(psyche_poll_cntrl) != mhi_cntrl)
+		return;
+
+	/* Channel doorbells can run in atomic context. */
+	guard(spinlock_irqsave)(&psyche_poll_kick_lock);
+	if (psyche_poll_cntrl == mhi_cntrl && !psyche_poll_paused &&
 	    time_after(jiffies, READ_ONCE(psyche_last_active_jiffies) +
 				msecs_to_jiffies(200))) {
 		WRITE_ONCE(psyche_last_active_jiffies, jiffies);
 		mod_delayed_work(system_wq, &psyche_er_poll_work, 1);
 	}
 }
+
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+/* Fast non-blocking lockdown; heavy hardware DMA isolation runs asynchronously. */
+static noinline bool psyche_runtime_fatal(struct mhi_controller *c, int hw_ee)
+{
+	unsigned long flags;
+
+	if (c != READ_ONCE(efs_owner))
+		return false;
+
+	write_lock_irqsave(&c->pm_lock, flags);
+	if ((c->pm_state != MHI_PM_M0 && c->pm_state != MHI_PM_M2) ||
+	    c->ee != MHI_EE_AMSS) {
+		write_unlock_irqrestore(&c->pm_lock, flags);
+		return false;
+	}
+
+	atomic_set(&psyche_fatal_latched, 1);
+	psyche_mhi_fast_reset_locked(c);
+	scoped_guard(raw_spinlock_irqsave, &psyche_bar_lock)
+		WRITE_ONCE(psyche_bar_blocked, true);
+	WRITE_ONCE(c->pm_state, MHI_PM_LD_ERR_FATAL_DETECT);
+	c->ee = MHI_EE_DISABLE_TRANSITION;
+	c->dev_state = MHI_STATE_RESET;
+	/* Queue before dropping pm_lock so disable/remove flushes cannot miss it. */
+	queue_work(system_unbound_wq, &psyche_runtime_fatal_work);
+	write_unlock_irqrestore(&c->pm_lock, flags);
+
+	scoped_guard(spinlock_irqsave, &psyche_poll_kick_lock)
+		psyche_poll_paused = true;
+	cancel_delayed_work(&psyche_er_poll_work);
+	wake_up_all(&c->state_event);
+	psyche_runtime_fatal_log_once(c, hw_ee);
+	return true;
+}
+#endif
 
 static void psyche_mhi_er_poll_fn(struct work_struct *work)
 {
@@ -524,10 +1375,8 @@ static void psyche_mhi_er_poll_fn(struct work_struct *work)
 
 	mutex_lock(&psyche_mhi_poll_lock);
 	mhi_cntrl = psyche_poll_cntrl;
-	if (psyche_trace_m3_exit && mhi_cntrl &&
-	    READ_ONCE(mhi_cntrl->pm_state) == MHI_PM_M3_EXIT)
-		psyche_m3_exit_polls++;
-	if (!mhi_cntrl || psyche_poll_paused || !mhi_cntrl->mhi_ctxt ||
+	if (!mhi_cntrl || psyche_poll_paused ||
+	    !mhi_cntrl->mhi_ctxt ||
 	    !MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state) ||
 	    MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
 		mutex_unlock(&psyche_mhi_poll_lock);
@@ -559,29 +1408,36 @@ static void psyche_mhi_er_poll_fn(struct work_struct *work)
 	    (mhi_cntrl->ee != MHI_EE_AMSS || !psyche_last_ee_poll_jiffies ||
 	     time_after(jiffies, psyche_last_ee_poll_jiffies + msecs_to_jiffies(2000)))) {
 		enum mhi_ee_type hw_ee = mhi_get_exec_env(mhi_cntrl);
+		char sfr_copy[257];
+		bool first_log;
+		bool has_sfr;
+		u8 sfr_hdr[4];
 
 		psyche_last_ee_poll_jiffies = jiffies;
 
-		if (psyche_sfr_buf && psyche_sfr_buf[0] != '\0' && !psyche_sfr_logged) {
-			psyche_sfr_logged = true;
-			psyche_sfr_buf[PSYCHE_MHI_SFR_LEN - 1] = '\0';
-			dev_err(&mhi_cntrl->mhi_dev->dev,
-				"sdx55m: SFR CRASH REASON: %s\n", psyche_sfr_buf);
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+		if ((hw_ee == MHI_EE_DISABLE_TRANSITION || hw_ee >= MHI_EE_MAX) &&
+		    psyche_runtime_fatal(mhi_cntrl, hw_ee)) {
+			mutex_unlock(&psyche_mhi_poll_lock);
+			return;
 		}
+#endif
+		has_sfr = psyche_sfr_copy(mhi_cntrl, sfr_copy, sizeof(sfr_copy),
+					  sfr_hdr, &first_log);
+		if (has_sfr && first_log)
+			dev_err(&mhi_cntrl->mhi_dev->dev,
+				"sdx55m: SFR CRASH REASON: %s\n", sfr_copy);
 		if (hw_ee == MHI_EE_DISABLE_TRANSITION || hw_ee >= MHI_EE_MAX) {
 			if (!psyche_link_lost_logged) {
 				psyche_link_lost_logged = true;
 				dev_warn(&mhi_cntrl->mhi_dev->dev,
 					 "sdx55m: link/EE lost (hw_ee=%d cur_ee=%d pm_state=0x%x)\n",
 					 hw_ee, mhi_cntrl->ee, mhi_cntrl->pm_state);
-				if (psyche_sfr_buf) {
-					psyche_sfr_buf[PSYCHE_MHI_SFR_LEN - 1] = '\0';
+				if (has_sfr)
 					dev_err(&mhi_cntrl->mhi_dev->dev,
 						"sdx55m: SFR on link-lost: [%02x %02x %02x %02x] str='%.256s'\n",
-						(u8)psyche_sfr_buf[0], (u8)psyche_sfr_buf[1],
-						(u8)psyche_sfr_buf[2], (u8)psyche_sfr_buf[3],
-						psyche_sfr_buf);
-				}
+						sfr_hdr[0], sfr_hdr[1], sfr_hdr[2],
+						sfr_hdr[3], sfr_copy);
 			}
 		} else if (hw_ee == MHI_EE_SBL && mhi_cntrl->ee != MHI_EE_SBL &&
 			   !psyche_sbl_queued) {
@@ -626,9 +1482,12 @@ static void psyche_mhi_er_poll_fn(struct work_struct *work)
 
 void psyche_mhi_er_poll_start(struct mhi_controller *mhi_cntrl)
 {
+	guard(mutex)(&psyche_poll_control_lock);
 	mutex_lock(&psyche_mhi_poll_lock);
-	WRITE_ONCE(psyche_poll_cntrl, mhi_cntrl);
-	WRITE_ONCE(psyche_poll_paused, false);
+	scoped_guard(spinlock_irqsave, &psyche_poll_kick_lock) {
+		psyche_poll_paused = false;
+		WRITE_ONCE(psyche_poll_cntrl, mhi_cntrl);
+	}
 	psyche_sbl_queued = false;
 	psyche_amss_queued = false;
 	psyche_link_lost_logged = false;
@@ -640,24 +1499,78 @@ void psyche_mhi_er_poll_start(struct mhi_controller *mhi_cntrl)
 	mutex_unlock(&psyche_mhi_poll_lock);
 }
 
+void psyche_mhi_sfr_free(struct mhi_controller *mhi_cntrl)
+{
+	char *buf = NULL;
+	dma_addr_t dma = 0;
+
+	psyche_mhi_fast_reset(mhi_cntrl);
+	scoped_guard(spinlock_irqsave, &psyche_sfr_lock) {
+		if (psyche_sfr_owner != mhi_cntrl)
+			return;
+		WRITE_ONCE(psyche_sfr_ready, false);
+		buf = psyche_sfr_buf;
+		dma = psyche_sfr_dma;
+		WRITE_ONCE(psyche_sfr_buf, NULL);
+		psyche_sfr_dma = 0;
+		psyche_sfr_owner = NULL;
+		psyche_sfr_logged = false;
+	}
+	if (buf)
+		dma_free_coherent(mhi_cntrl->cntrl_dev, PSYCHE_MHI_SFR_LEN,
+				  buf, dma);
+}
+
 void psyche_mhi_sfr_init(struct mhi_controller *mhi_cntrl)
 {
 	struct mhi_cmd *mhi_cmd = &mhi_cntrl->mhi_cmd[PRIMARY_CMD_RING];
 	struct mhi_ring *ring = &mhi_cmd->ring;
 	struct mhi_ring_element *cmd_tre;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+	char *new_buf = NULL;
+	dma_addr_t new_dma = 0, sfr_dma = 0;
+	bool need_alloc, valid = false;
 
-	if (!psyche_sfr_buf) {
-		psyche_sfr_buf = dma_alloc_coherent(mhi_cntrl->cntrl_dev,
-						    PSYCHE_MHI_SFR_LEN,
-						    &psyche_sfr_dma, GFP_KERNEL);
-		if (!psyche_sfr_buf) {
+	scoped_guard(spinlock_irqsave, &psyche_sfr_lock) {
+		if (psyche_sfr_owner && psyche_sfr_owner != mhi_cntrl) {
+			dev_warn(dev, "sdx55m: SFR already bound to another controller\n");
+			return;
+		}
+		need_alloc = !psyche_sfr_buf;
+	}
+
+	if (need_alloc) {
+		new_buf = dma_alloc_coherent(mhi_cntrl->cntrl_dev,
+					     PSYCHE_MHI_SFR_LEN,
+					     &new_dma, GFP_KERNEL);
+		if (!new_buf) {
 			dev_err(dev, "sdx55m: SFR dma_alloc_coherent failed\n");
 			return;
 		}
 	}
-	memset(psyche_sfr_buf, 0, PSYCHE_MHI_SFR_LEN);
-	psyche_sfr_logged = false;
+
+	scoped_guard(spinlock_irqsave, &psyche_sfr_lock) {
+		if (!psyche_sfr_owner || psyche_sfr_owner == mhi_cntrl) {
+			WRITE_ONCE(psyche_sfr_ready, false);
+			if (!psyche_sfr_buf && new_buf) {
+				WRITE_ONCE(psyche_sfr_buf, new_buf);
+				psyche_sfr_dma = new_dma;
+				psyche_sfr_owner = mhi_cntrl;
+				new_buf = NULL;
+			}
+			if (psyche_sfr_buf) {
+				memset(psyche_sfr_buf, 0, PSYCHE_MHI_SFR_LEN);
+				psyche_sfr_logged = false;
+				sfr_dma = psyche_sfr_dma;
+				valid = true;
+			}
+		}
+	}
+	if (new_buf)
+		dma_free_coherent(mhi_cntrl->cntrl_dev, PSYCHE_MHI_SFR_LEN,
+				  new_buf, new_dma);
+	if (!valid)
+		return;
 
 	spin_lock_bh(&mhi_cmd->lock);
 	if (!get_nr_avail_ring_elements(mhi_cntrl, ring)) {
@@ -666,7 +1579,7 @@ void psyche_mhi_sfr_init(struct mhi_controller *mhi_cntrl)
 		return;
 	}
 	cmd_tre = ring->wp;
-	cmd_tre->ptr = cpu_to_le64(psyche_sfr_dma);
+	cmd_tre->ptr = cpu_to_le64(sfr_dma);
 	cmd_tre->dword[0] = cpu_to_le32(PSYCHE_MHI_SFR_LEN - 1);
 	cmd_tre->dword[1] = cpu_to_le32(PSYCHE_MHI_CMD_SFR_CFG << 16);
 	mhi_add_ring_element(mhi_cntrl, ring);
@@ -675,33 +1588,27 @@ void psyche_mhi_sfr_init(struct mhi_controller *mhi_cntrl)
 		mhi_ring_cmd_db(mhi_cntrl, mhi_cmd);
 	read_unlock_bh(&mhi_cntrl->pm_lock);
 	spin_unlock_bh(&mhi_cmd->lock);
-	dev_info(dev, "sdx55m: queued SFR_CFG cmd dma=%pad len=%u\n",
-		 &psyche_sfr_dma, PSYCHE_MHI_SFR_LEN);
+
+	scoped_guard(spinlock_irqsave, &psyche_sfr_lock) {
+		if (psyche_sfr_owner == mhi_cntrl && psyche_sfr_buf)
+			WRITE_ONCE(psyche_sfr_ready, true);
+	}
 }
 
 void psyche_mhi_er_poll_stop(struct mhi_controller *mhi_cntrl)
 {
+	guard(mutex)(&psyche_poll_control_lock);
 	mutex_lock(&psyche_mhi_poll_lock);
 	if (psyche_poll_cntrl == mhi_cntrl) {
-		psyche_poll_cntrl = NULL;
-		psyche_poll_paused = false;
+		scoped_guard(spinlock_irqsave, &psyche_poll_kick_lock) {
+			WRITE_ONCE(psyche_poll_cntrl, NULL);
+			psyche_poll_paused = false;
+		}
 		psyche_sbl_queued = false;
 		psyche_amss_queued = false;
 		psyche_link_lost_logged = false;
 		psyche_sbl_seen_jiffies = 0;
 		psyche_amss_seen_jiffies = 0;
-		mutex_unlock(&psyche_mhi_poll_lock);
-		cancel_delayed_work_sync(&psyche_er_poll_work);
-		return;
-	}
-	mutex_unlock(&psyche_mhi_poll_lock);
-}
-
-void psyche_mhi_er_poll_pause(struct mhi_controller *mhi_cntrl)
-{
-	mutex_lock(&psyche_mhi_poll_lock);
-	if (psyche_poll_cntrl == mhi_cntrl) {
-		WRITE_ONCE(psyche_poll_paused, true);
 		mutex_unlock(&psyche_mhi_poll_lock);
 		cancel_delayed_work_sync(&psyche_er_poll_work);
 		return;
@@ -719,143 +1626,44 @@ static bool psyche_sdx55m_controller(struct mhi_controller *cntrl)
 	       of_machine_is_compatible("xiaomi,psyche");
 }
 
-/* Compare DMA addresses, never dereference a device-provided pointer. */
-static u64 psyche_ring_addr(struct mhi_ring *ring, void *ptr)
-{
-	void *base = READ_ONCE(ring->base);
-
-	if (!base || !ptr || (unsigned long)ptr - (unsigned long)base >= ring->len)
-		return 0;
-	return ring->iommu_base + (ptr - base);
-}
-
-void psyche_mhi_sleep_diag(struct mhi_controller *cntrl, const char *stage)
-{
-	struct device *dev = cntrl->cntrl_dev;
-	u64 rp[4], wp[4], hw[2], now;
-	bool sfr;
-	int i;
-
-	if (!psyche_sdx55m_controller(cntrl) || strcmp(dev_name(dev), "0002:01:00.0") ||
-	    !cntrl->mhi_ctxt || !cntrl->mhi_ctxt->er_ctxt || !cntrl->mhi_event ||
-	    !cntrl->mhi_chan || cntrl->max_chan < 12 || cntrl->total_ev_rings < 2)
-		return;
-
-	now = ktime_get_boottime_ns();
-	dma_rmb();
-	sfr = psyche_sfr_buf && READ_ONCE(psyche_sfr_buf[0]);
-	for (i = 0; i < 4; i++) {
-		struct mhi_ring *r;
-
-		if (i < 2) {
-			r = &cntrl->mhi_event[i].ring;
-			hw[i] = le64_to_cpu(cntrl->mhi_ctxt->er_ctxt[i].rp);
-		} else {
-			r = &cntrl->mhi_chan[10 + i - 2].tre_ring;
-		}
-		rp[i] = psyche_ring_addr(r, READ_ONCE(r->rp));
-		wp[i] = psyche_ring_addr(r, READ_ONCE(r->wp));
-	}
-
-	dev_info(dev, "%s ns=%llu sfr=%u pending=%d dev_wake=%d UL10 rp/wp=%llx/%llx DL11=%llx/%llx ER0 hw_rp/sw_rp/wp=%llx/%llx/%llx ER1=%llx/%llx/%llx\n",
-		 stage, now, sfr, atomic_read(&cntrl->pending_pkts),
-		 atomic_read(&cntrl->dev_wake), rp[2], wp[2], rp[3], wp[3],
-		 hw[0], rp[0], wp[0], hw[1], rp[1], wp[1]);
-}
-
-bool psyche_mhi_trace_modem(struct mhi_controller *cntrl)
+bool psyche_is_modem(struct mhi_controller *cntrl)
 {
 	return psyche_sdx55m_controller(cntrl) &&
 	       !strcmp(dev_name(cntrl->cntrl_dev), "0002:01:00.0");
 }
 
-/* Copy under pm_lock immediately before the M0 write. Print after unlock. */
-void psyche_mhi_pre_m0(char *reason)
+static int psyche_poll_control(struct mhi_controller *cntrl, bool pause)
 {
-	dma_rmb();
-	if (psyche_sfr_buf && READ_ONCE(psyche_sfr_buf[0])) {
-		dma_rmb();
-		memcpy(reason, psyche_sfr_buf, 64);
-		reason[64] = 0;
-	} else {
-		reason[0] = 0;
+	guard(mutex)(&psyche_poll_control_lock);
+	scoped_guard(mutex, &psyche_mhi_poll_lock) {
+		if (psyche_poll_cntrl != cntrl)
+			return -ENODEV;
+
+		/* Finish any in-flight kick before dropping the worker lock. */
+		scoped_guard(spinlock_irqsave, &psyche_poll_kick_lock) {
+			psyche_poll_paused = pause;
+		}
+
+		if (!pause) {
+			WRITE_ONCE(psyche_last_active_jiffies, jiffies);
+			psyche_last_ee_poll_jiffies = 0;
+			mod_delayed_work(system_wq, &psyche_er_poll_work, 1);
+			return 0;
+		}
 	}
+
+	cancel_delayed_work_sync(&psyche_er_poll_work);
+	return 0;
 }
 
-/* Private to the MHI core (pm.c). */
-void psyche_mhi_resume_diag(struct mhi_controller *cntrl, bool ok);
-
-void psyche_mhi_resume_diag(struct mhi_controller *cntrl, bool ok)
+void psyche_mhi_er_poll_pause(struct mhi_controller *mhi_cntrl)
 {
-	struct device *dev = cntrl->cntrl_dev;
-	struct pci_dev *pdev, *bridge;
-	u16 vendor = 0xffff, cmd = 0xffff, pmcsr = 0xffff, link = 0;
-	unsigned int polls;
-	u32 ctrl, status;
-	bool up;
-
-	if (!psyche_sdx55m_controller(cntrl))
-		return;
-
-	mutex_lock(&psyche_mhi_poll_lock);
-	polls = psyche_trace_m3_exit ? psyche_m3_exit_polls : 0;
-	psyche_trace_m3_exit = false;
-	mutex_unlock(&psyche_mhi_poll_lock);
-
-	if (ok) {
-		dev_info(dev, "sdx55m M3->M0 complete polls=%u\n", polls);
-		return;
-	}
-
-	pdev = to_pci_dev(dev);
-	bridge = pci_upstream_bridge(pdev);
-	up = bridge && !pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &link) &&
-	     link != 0xffff && (link & PCI_EXP_LNKSTA_DLLLA) &&
-	     !(link & PCI_EXP_LNKSTA_LT);
-	if (up && !pci_read_config_word(pdev, PCI_VENDOR_ID, &vendor) &&
-	    vendor == pdev->vendor) {
-		pci_read_config_word(pdev, PCI_COMMAND, &cmd);
-		if (pdev->pm_cap)
-			pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr);
-	}
-	dev_err(dev, "sdx55m M0 failed polls=%u vendor=%04x CMD=%04x PMCSR=%04x LNKSTA=%04x\n",
-		polls, vendor, cmd, pmcsr, link);
-
-	if (cntrl->mhi_ctxt && cntrl->mhi_ctxt->er_ctxt && cntrl->mhi_event &&
-	    cntrl->total_ev_rings && cntrl->mhi_event[0].ring.base) {
-		struct mhi_ring *ring = &cntrl->mhi_event[0].ring;
-		dma_addr_t hw = le64_to_cpu(cntrl->mhi_ctxt->er_ctxt[0].rp);
-		dma_addr_t rp = ring->iommu_base + (READ_ONCE(ring->rp) - ring->base);
-		dma_addr_t wp = ring->iommu_base + (READ_ONCE(ring->wp) - ring->base);
-
-		dev_err(dev, "ER0 hw_rp=%pad sw_rp=%pad wp=%pad\n", &hw, &rp, &wp);
-	}
-
-	/* Never probe an inaccessible BAR just to collect diagnostics. */
-	if (!up || vendor == 0xffff || vendor != pdev->vendor || cmd == 0xffff ||
-	    !(cmd & PCI_COMMAND_MEMORY) ||
-	    (pdev->pm_cap && (pmcsr & PCI_PM_CTRL_STATE_MASK)) ||
-	    !cntrl->regs || !cntrl->bhi)
-		return;
-
-	if (!mhi_read_reg(cntrl, cntrl->regs, MHICTRL, &ctrl) &&
-	    !mhi_read_reg(cntrl, cntrl->regs, MHISTATUS, &status))
-		dev_err(dev, "MHICTRL=%08x MHISTATUS=%08x EE=%d\n",
-			ctrl, status, mhi_get_exec_env(cntrl));
+	psyche_poll_control(mhi_cntrl, true);
 }
 
 void psyche_mhi_er_poll_resume(struct mhi_controller *mhi_cntrl)
 {
-	mutex_lock(&psyche_mhi_poll_lock);
-	if (psyche_poll_cntrl == mhi_cntrl) {
-		psyche_trace_m3_exit = psyche_sdx55m_controller(mhi_cntrl);
-		psyche_m3_exit_polls = 0;
-		WRITE_ONCE(psyche_poll_paused, false);
-		WRITE_ONCE(psyche_last_active_jiffies, jiffies);
-		psyche_last_ee_poll_jiffies = 0;
-		mod_delayed_work(system_wq, &psyche_er_poll_work, 1);
-	}
-	mutex_unlock(&psyche_mhi_poll_lock);
+	psyche_poll_control(mhi_cntrl, false);
 }
 
 irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
@@ -922,6 +1730,22 @@ irqreturn_t mhi_intvec_handler(int irq_number, void *dev)
 	/* Wake up events waiting for state change */
 	wake_up_all(&mhi_cntrl->state_event);
 
+	if (unlikely(psyche_mhi_fast_is_prepared(mhi_cntrl))) {
+		unsigned long flags;
+		bool handled = false;
+
+		raw_spin_lock_irqsave(&psyche_fast.lock, flags);
+		if (psyche_fast.owner == mhi_cntrl && psyche_fast.prepared) {
+			psyche_fast.wake_pending = true;
+			handled = true;
+		}
+		raw_spin_unlock_irqrestore(&psyche_fast.lock, flags);
+		if (handled) {
+			psyche_mhi_hard_wake(mhi_cntrl);
+			return IRQ_HANDLED;
+		}
+	}
+
 	return IRQ_WAKE_THREAD;
 }
 
@@ -952,7 +1776,7 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 	struct mhi_ring *buf_ring, *tre_ring;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	struct mhi_result result;
-	unsigned long flags = 0;
+	unsigned long flags = 0, pm_lock_flags = 0;
 	u32 ev_code;
 
 	ev_code = MHI_TRE_GET_EV_CODE(event);
@@ -963,15 +1787,15 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 		-EOVERFLOW : 0;
 
 	/*
-	 * If it's a DB Event then we need to grab the lock
-	 * with preemption disabled and as a write because we
-	 * have to update db register and there are chances that
-	 * another thread could be doing the same.
+	 * If it's a DB Event then we need to grab pm_lock before mhi_chan->lock
+	 * to preserve the global pm_lock -> mhi_chan->lock ordering.
 	 */
-	if (ev_code >= MHI_EV_CC_OOB)
+	if (ev_code >= MHI_EV_CC_OOB) {
+		read_lock_irqsave(&mhi_cntrl->pm_lock, pm_lock_flags);
 		write_lock_irqsave(&mhi_chan->lock, flags);
-	else
+	} else {
 		read_lock_bh(&mhi_chan->lock);
+	}
 
 	if (mhi_chan->ch_state != MHI_CH_STATE_ENABLED)
 		goto end_process_tx_event;
@@ -1067,18 +1891,11 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 	} /* CC_EOT */
 	case MHI_EV_CC_OOB:
 	case MHI_EV_CC_DB_MODE:
-	{
-		unsigned long pm_lock_flags;
-
 		mhi_chan->db_cfg.db_mode = 1;
-		read_lock_irqsave(&mhi_cntrl->pm_lock, pm_lock_flags);
 		if (tre_ring->wp != tre_ring->rp &&
-		    MHI_DB_ACCESS_VALID(mhi_cntrl)) {
-			mhi_ring_chan_db(mhi_cntrl, mhi_chan);
-		}
-		read_unlock_irqrestore(&mhi_cntrl->pm_lock, pm_lock_flags);
+		    MHI_DB_ACCESS_VALID(mhi_cntrl))
+			__mhi_ring_chan_db(mhi_cntrl, mhi_chan, false);
 		break;
-	}
 	case MHI_EV_CC_BAD_TRE:
 	default:
 		dev_err(dev, "Unknown event 0x%x\n", ev_code);
@@ -1086,10 +1903,12 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 	} /* switch(MHI_EV_READ_CODE(EV_TRB_CODE,event)) */
 
 end_process_tx_event:
-	if (ev_code >= MHI_EV_CC_OOB)
+	if (ev_code >= MHI_EV_CC_OOB) {
 		write_unlock_irqrestore(&mhi_chan->lock, flags);
-	else
+		read_unlock_irqrestore(&mhi_cntrl->pm_lock, pm_lock_flags);
+	} else {
 		read_unlock_bh(&mhi_chan->lock);
+	}
 
 	return 0;
 }
@@ -1453,6 +2272,12 @@ void mhi_ev_task(unsigned long data)
 	struct mhi_event *mhi_event = (struct mhi_event *)data;
 	struct mhi_controller *mhi_cntrl = mhi_event->mhi_cntrl;
 
+	if (unlikely(psyche_mhi_fast_is_prepared(mhi_cntrl))) {
+		psyche_mhi_fast_mark_wake(mhi_cntrl, true);
+		psyche_mhi_hard_wake(mhi_cntrl);
+		return;
+	}
+
 	/* process all pending events */
 	spin_lock_bh(&mhi_event->lock);
 	mhi_event->process_event(mhi_cntrl, mhi_event, U32_MAX);
@@ -1468,6 +2293,12 @@ void mhi_ctrl_ev_task(unsigned long data)
 	enum mhi_pm_state pm_state = 0;
 	int ret;
 
+	if (unlikely(psyche_mhi_fast_is_prepared(mhi_cntrl))) {
+		psyche_mhi_fast_mark_wake(mhi_cntrl, true);
+		psyche_mhi_hard_wake(mhi_cntrl);
+		return;
+	}
+
 	/*
 	 * We can check PM state w/o a lock here because there is no way
 	 * PM state can change from reg access valid to no access while this
@@ -1479,7 +2310,10 @@ void mhi_ctrl_ev_task(unsigned long data)
 		 * process it since we are probably in a suspended state,
 		 * so trigger a resume.
 		 */
-		mhi_trigger_resume(mhi_cntrl);
+		if (!MHI_PM_IN_FATAL_STATE(READ_ONCE(mhi_cntrl->pm_state)) ||
+		    (!psyche_mission_enabled(mhi_cntrl) &&
+		     !psyche_runtime_fatal_active(mhi_cntrl)))
+			mhi_trigger_resume(mhi_cntrl);
 
 		return;
 	}
@@ -1516,28 +2350,39 @@ static bool mhi_is_ring_full(struct mhi_controller *mhi_cntrl,
 	return (tmp == ring->rp);
 }
 
+static int __mhi_gen_tre(struct mhi_controller *mhi_cntrl,
+			 struct mhi_chan *mhi_chan,
+			 struct mhi_buf_info *info, enum mhi_flags flags);
+
 static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
 		     enum dma_data_direction dir, enum mhi_flags mflags)
 {
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
 	struct mhi_chan *mhi_chan = (dir == DMA_TO_DEVICE) ? mhi_dev->ul_chan :
 							     mhi_dev->dl_chan;
-	struct mhi_ring *tre_ring = &mhi_chan->tre_ring;
 	unsigned long flags;
 	int ret;
 
-	if (unlikely(MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)))
-		return -EIO;
-
-	ret = mhi_is_ring_full(mhi_cntrl, tre_ring);
-	if (unlikely(ret))
-		return -EAGAIN;
-
-	ret = mhi_gen_tre(mhi_cntrl, mhi_chan, buf_info, mflags);
-	if (unlikely(ret))
-		return ret;
-
 	read_lock_irqsave(&mhi_cntrl->pm_lock, flags);
+	if (unlikely(MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state) ||
+		     mhi_cntrl->pm_state == MHI_PM_DISABLE ||
+		     psyche_runtime_fatal_active(mhi_cntrl))) {
+		read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
+		return -EIO;
+	}
+
+	if (unlikely(dir == DMA_TO_DEVICE &&
+		     psyche_mhi_fast_tx_blocked(mhi_cntrl))) {
+		psyche_mhi_fast_mark_wake(mhi_cntrl, false);
+		read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
+		psyche_mhi_hard_wake(mhi_cntrl);
+		return -EBUSY;
+	}
+
+	write_lock(&mhi_chan->lock);
+	ret = __mhi_gen_tre(mhi_cntrl, mhi_chan, buf_info, mflags);
+	if (unlikely(ret))
+		goto err_unlock_chan;
 
 	/* Packet is queued, take a usage ref to exit M3 if necessary
 	 * for host->device buffer, balanced put is done on buffer completion
@@ -1552,13 +2397,19 @@ static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
 		atomic_inc(&mhi_cntrl->pending_pkts);
 
 	if (likely(MHI_DB_ACCESS_VALID(mhi_cntrl)))
-		mhi_ring_chan_db(mhi_cntrl, mhi_chan);
+		__mhi_ring_chan_db(mhi_cntrl, mhi_chan, false);
 
 	if (dir == DMA_FROM_DEVICE)
 		mhi_cntrl->runtime_put(mhi_cntrl);
 
+	write_unlock(&mhi_chan->lock);
 	read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
 
+	return 0;
+
+err_unlock_chan:
+	write_unlock(&mhi_chan->lock);
+	read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
 	return ret;
 }
 
@@ -1580,25 +2431,26 @@ int mhi_queue_skb(struct mhi_device *mhi_dev, enum dma_data_direction dir,
 }
 EXPORT_SYMBOL_GPL(mhi_queue_skb);
 
-int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,
-			struct mhi_buf_info *info, enum mhi_flags flags)
+static int __mhi_gen_tre(struct mhi_controller *mhi_cntrl,
+			 struct mhi_chan *mhi_chan,
+			 struct mhi_buf_info *info, enum mhi_flags flags)
 {
 	struct mhi_ring *buf_ring, *tre_ring;
 	struct mhi_ring_element *mhi_tre;
 	struct mhi_buf_info *buf_info;
 	int eot, eob, chain, bei;
-	int ret = 0;
+	int ret;
 
-	/* Protect accesses for reading and incrementing WP */
-	write_lock_bh(&mhi_chan->lock);
+	lockdep_assert_held_write(&mhi_chan->lock);
 
-	if (mhi_chan->ch_state != MHI_CH_STATE_ENABLED) {
-		ret = -ENODEV;
-		goto out;
-	}
+	if (mhi_chan->ch_state != MHI_CH_STATE_ENABLED)
+		return -ENODEV;
 
 	buf_ring = &mhi_chan->buf_ring;
 	tre_ring = &mhi_chan->tre_ring;
+
+	if (unlikely(mhi_is_ring_full(mhi_cntrl, tre_ring)))
+		return -EAGAIN;
 
 	buf_info = buf_ring->wp;
 	WARN_ON(buf_info->used);
@@ -1615,7 +2467,7 @@ int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,
 	if (!info->pre_mapped) {
 		ret = mhi_cntrl->map_single(mhi_cntrl, buf_info);
 		if (ret)
-			goto out;
+			return ret;
 	}
 
 	eob = !!(flags & MHI_EOB);
@@ -1633,7 +2485,17 @@ int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,
 	mhi_add_ring_element(mhi_cntrl, tre_ring);
 	mhi_add_ring_element(mhi_cntrl, buf_ring);
 
-out:
+	return 0;
+}
+
+int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,
+		struct mhi_buf_info *info, enum mhi_flags flags)
+{
+	int ret;
+
+	/* Protect accesses for reading and incrementing WP */
+	write_lock_bh(&mhi_chan->lock);
+	ret = __mhi_gen_tre(mhi_cntrl, mhi_chan, info, flags);
 	write_unlock_bh(&mhi_chan->lock);
 
 	return ret;
@@ -1850,6 +2712,11 @@ static int mhi_prepare_channel(struct mhi_controller *mhi_cntrl,
 
 	/* Check of client manages channel context for offload channels */
 	if (!mhi_chan->offload_ch) {
+		if (mhi_chan->ch_state == MHI_CH_STATE_ENABLED || mhi_chan->tre_ring.base ||
+		    mhi_chan->buf_ring.base || mhi_chan->tre_ring.ctxt_wp) {
+			ret = -EBUSY;
+			goto error_init_chan;
+		}
 		ret = mhi_init_chan_ctxt(mhi_cntrl, mhi_chan);
 		if (ret)
 			goto error_init_chan;
@@ -1893,7 +2760,7 @@ static int mhi_prepare_channel(struct mhi_controller *mhi_cntrl,
 		read_lock_bh(&mhi_cntrl->pm_lock);
 		if (MHI_DB_ACCESS_VALID(mhi_cntrl)) {
 			read_lock_irq(&mhi_chan->lock);
-			mhi_ring_chan_db(mhi_cntrl, mhi_chan);
+			__mhi_ring_chan_db(mhi_cntrl, mhi_chan, false);
 			read_unlock_irq(&mhi_chan->lock);
 		}
 		read_unlock_bh(&mhi_cntrl->pm_lock);
@@ -2008,6 +2875,9 @@ void mhi_reset_chan(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan)
 		return;
 
 	read_lock_bh(&mhi_cntrl->pm_lock);
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	psyche_efs_reset(mhi_cntrl, mhi_chan->chan);
+#endif
 	mhi_event = &mhi_cntrl->mhi_event[mhi_chan->er_index];
 	er_ctxt = &mhi_cntrl->mhi_ctxt->er_ctxt[mhi_chan->er_index];
 

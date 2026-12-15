@@ -16,7 +16,6 @@
 #include <soc/qcom/rpmh.h>
 #include <dt-bindings/power/qcom-rpmpd.h>
 #include <dt-bindings/power/qcom,rpmhpd.h>
-#include "../../soc/qcom/psyche-rpmh.h"
 
 #define domain_to_rpmhpd(domain) container_of(domain, struct rpmhpd, pd)
 
@@ -476,42 +475,6 @@ static struct rpmhpd *sm8250_rpmhpds[] = {
 	[RPMHPD_MX] = &mx,
 	[RPMHPD_MX_AO] = &mx_ao,
 };
-
-/*
- * Last CPU, IRQs off. Use the actual aggregate sent to the cache, including
- * equal votes and pre-sync clamping. EBI has no sleep peer (-1 = unset).
- */
-void psyche_pd_snapshot(struct psyche_pds *out, const struct psyche_cache *cache)
-{
-	static struct rpmhpd * const domains[] = {
-		&cx_w_mx_parent, &cx_ao_w_mx_parent, &mx, &mx_ao,
-		&mmcx, &mmcx_ao, &ebi,
-	};
-	unsigned int i, j;
-
-	BUILD_BUG_ON(ARRAY_SIZE(domains) != ARRAY_SIZE(out->entries));
-	for (i = 0; i < ARRAY_SIZE(domains); i++) {
-		const struct rpmhpd *pd = domains[i];
-		struct psyche_pd *v = &out->entries[i];
-
-		v->name = pd->pd.name;
-		v->enabled = READ_ONCE(pd->enabled);
-		v->synced = READ_ONCE(pd->state_synced);
-		v->corner = READ_ONCE(pd->corner);
-		v->enable_corner = READ_ONCE(pd->enable_corner);
-		v->active_corner = READ_ONCE(pd->active_corner);
-		v->peer_enabled = pd->peer && READ_ONCE(pd->peer->enabled);
-		v->sleep = -1;
-		for (j = 0; j < cache->nr; j++) {
-			const struct psyche_scalar *a = &cache->entries[j];
-
-			if (a->addr == pd->addr && a->have_sleep) {
-				v->sleep = a->sleep;
-				break;
-			}
-		}
-	}
-}
 
 static const struct rpmhpd_desc sm8250_desc = {
 	.rpmhpds = sm8250_rpmhpds,

@@ -413,9 +413,56 @@ void psyche_mhi_er_poll_start(struct mhi_controller *mhi_cntrl);
 void psyche_mhi_er_poll_stop(struct mhi_controller *mhi_cntrl);
 void psyche_mhi_er_poll_pause(struct mhi_controller *mhi_cntrl);
 void psyche_mhi_er_poll_resume(struct mhi_controller *mhi_cntrl);
-void psyche_mhi_sleep_diag(struct mhi_controller *cntrl, const char *stage);
-bool psyche_mhi_trace_modem(struct mhi_controller *cntrl);
-void psyche_mhi_pre_m0(char *reason);
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+int psyche_efs_init(struct mhi_controller *c);
+void psyche_efs_destroy(struct mhi_controller *c);
+void psyche_efs_reset(struct mhi_controller *c, unsigned int chan);
+void psyche_efs_stop(struct mhi_controller *c, bool disable);
+void psyche_efs_start(struct mhi_controller *c, bool replay);
+void psyche_efs_m0(struct mhi_controller *c);
+bool psyche_efs_busy(struct mhi_controller *c);
+void psyche_runtime_fatal_flush(struct mhi_controller *c);
+bool psyche_runtime_fatal_active(struct mhi_controller *c);
+bool psyche_mission_enabled(struct mhi_controller *c);
+void psyche_mission_bar(struct mhi_controller *c, bool block);
+#else
+static inline bool psyche_efs_busy(struct mhi_controller *c)
+{
+	return false;
+}
+
+static inline bool psyche_mission_enabled(struct mhi_controller *c)
+{
+	return false;
+}
+
+static inline bool psyche_runtime_fatal_active(struct mhi_controller *c)
+{
+	return false;
+}
+#endif
+
+void psyche_mhi_fast_begin(struct mhi_controller *mhi_cntrl);
+void psyche_mhi_fast_commit(struct mhi_controller *mhi_cntrl,
+			    enum mhi_pm_state saved_pm,
+			    enum mhi_state saved_dev,
+			    bool saved_wake_set);
+void psyche_mhi_fast_reset_locked(struct mhi_controller *mhi_cntrl);
+void psyche_mhi_fast_reset(struct mhi_controller *mhi_cntrl);
+bool psyche_mhi_fast_is_prepared(struct mhi_controller *mhi_cntrl);
+bool psyche_mhi_fast_tx_blocked(struct mhi_controller *mhi_cntrl);
+bool psyche_mhi_fast_wake_pending(struct mhi_controller *mhi_cntrl);
+void psyche_mhi_fast_mark_wake(struct mhi_controller *mhi_cntrl, bool events);
+bool psyche_mhi_fast_snapshot(struct mhi_controller *mhi_cntrl,
+			      enum mhi_pm_state *saved_pm,
+			      enum mhi_state *saved_dev);
+bool psyche_mhi_has_pending_events(struct mhi_controller *mhi_cntrl);
+bool psyche_mhi_ctrl_pending(struct mhi_controller *mhi_cntrl);
+void psyche_mhi_replay_events(struct mhi_controller *mhi_cntrl);
+void psyche_mhi_hard_wake(struct mhi_controller *mhi_cntrl);
+
+void psyche_mhi_sfr_free(struct mhi_controller *cntrl);
+bool psyche_is_modem(struct mhi_controller *cntrl);
 void psyche_mhi_sfr_init(struct mhi_controller *mhi_cntrl);
 irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *dev);
 irqreturn_t mhi_intvec_handler(int irq_number, void *dev);

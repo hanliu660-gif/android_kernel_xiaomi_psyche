@@ -15,6 +15,7 @@ struct qrtr_mhi_dev {
 	struct qrtr_endpoint ep;
 	struct mhi_device *mhi_dev;
 	struct device *dev;
+	bool suspended_unprepared;
 };
 
 /* From MHI to QRTR */
@@ -41,8 +42,10 @@ static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
 	/* Done with the buffer, now recycle it for future use */
 	rc = mhi_queue_buf(mhi_dev, DMA_FROM_DEVICE, mhi_res->buf_addr,
 			   mhi_dev->mhi_cntrl->buffer_len, MHI_EOT);
-	if (rc)
+	if (rc) {
+		devm_kfree(&mhi_dev->dev, mhi_res->buf_addr);
 		dev_err(&mhi_dev->dev, "Failed to recycle the buffer: %d\n", rc);
+	}
 }
 
 /* From QRTR to MHI */
@@ -99,6 +102,7 @@ static int qcom_mhi_qrtr_queue_dl_buffers(struct mhi_device *mhi_dev)
 		ret = mhi_queue_buf(mhi_dev, DMA_FROM_DEVICE, buf, mhi_dev->mhi_cntrl->buffer_len,
 				    MHI_EOT);
 		if (ret) {
+			devm_kfree(&mhi_dev->dev, buf);
 			dev_err(&mhi_dev->dev, "Failed to queue buffer: %d\n", ret);
 			return ret;
 		}
@@ -153,7 +157,8 @@ static void qcom_mhi_qrtr_remove(struct mhi_device *mhi_dev)
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
 
 	qrtr_endpoint_unregister(&qdev->ep);
-	mhi_unprepare_from_transfer(mhi_dev);
+	if (!qdev->suspended_unprepared)
+		mhi_unprepare_from_transfer(mhi_dev);
 	dev_set_drvdata(&mhi_dev->dev, NULL);
 }
 
@@ -166,17 +171,24 @@ MODULE_DEVICE_TABLE(mhi, qcom_mhi_qrtr_id_table);
 static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 {
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
-	enum mhi_state state;
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 
-	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
-	/*
-	 * If the device is in suspend state, then no need for the
-	 * client driver to unprepare the channels.
-	 */
-	if (state == MHI_STATE_M3)
+	/* A previous resume may have rolled back during buffer allocation. */
+	if (qdev->suspended_unprepared)
 		return 0;
 
+	/*
+	 * If the device is in suspend state (including software M3_FAST,
+	 * checked before MMIO so L1.2 is not woken), leave channels prepared.
+	 */
+	if (READ_ONCE(mhi_dev->mhi_cntrl->dev_state) == MHI_STATE_M3_FAST ||
+	    mhi_get_mhi_state(mhi_dev->mhi_cntrl) == MHI_STATE_M3) {
+		qdev->suspended_unprepared = false;
+		return 0;
+	}
+
 	mhi_unprepare_from_transfer(mhi_dev);
+	qdev->suspended_unprepared = true;
 
 	return 0;
 }
@@ -184,16 +196,10 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 {
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
-	enum mhi_state state;
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 	int rc;
 
-	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
-	/*
-	 * If the device is in suspend state, we won't unprepare channels
-	 * in suspend callback, therefore no need to prepare channels when
-	 * resume.
-	 */
-	if (state == MHI_STATE_M3)
+	if (!qdev->suspended_unprepared)
 		return 0;
 
 	rc = mhi_prepare_for_transfer(mhi_dev);
@@ -202,7 +208,13 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 		return rc;
 	}
 
-	return qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+	if (rc)
+		mhi_unprepare_from_transfer(mhi_dev);
+	else
+		qdev->suspended_unprepared = false;
+
+	return rc;
 }
 
 static const struct dev_pm_ops qcom_mhi_qrtr_pm_ops = {

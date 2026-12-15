@@ -20,6 +20,7 @@
 #include <linux/platform_device.h>
 
 #include "../../pci.h"
+#include "../../../soc/qcom/psyche-pcie.h"
 #include "pcie-designware.h"
 
 static struct pci_ops dw_pcie_ops;
@@ -87,6 +88,10 @@ static void dw_chained_msi_isr(struct irq_desc *desc)
 	chained_irq_enter(chip, desc);
 
 	pp = irq_desc_get_handler_data(desc);
+	if (unlikely(psyche_pcie2_msi_intercept(pp, irq_desc_get_irq(desc)))) {
+		chained_irq_exit(chip, desc);
+		return;
+	}
 	dw_handle_msi_irq(pp);
 
 	chained_irq_exit(chip, desc);

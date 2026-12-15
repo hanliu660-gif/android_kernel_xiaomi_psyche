@@ -2908,7 +2908,6 @@ static const struct qmp_phy_init_tbl sa8775p_qmp_gen4x4_pcie_serdes_alt_tbl[] = 
 	QMP_PHY_INIT_CFG(QSERDES_V5_COM_VCO_DC_LEVEL_CTRL, 0x0f),
 };
 
-
 static const struct qmp_phy_init_tbl sa8775p_qmp_gen4x4_pcie_rc_serdes_alt_tbl[] = {
 	QMP_PHY_INIT_CFG(QSERDES_V5_COM_SSC_EN_CENTER, 0x00),
 	QMP_PHY_INIT_CFG(QSERDES_V5_COM_SSC_PER1, 0x31),
@@ -4736,9 +4735,9 @@ int psyche_qmp_drv_clocks(struct phy *phy, struct clk_bulk_data *out);
 /* Called only by the built-in RC during noirq with the PHY still powered. */
 int psyche_qmp_drv_clocks(struct phy *phy, struct clk_bulk_data *out)
 {
-	static const char * const ids[] = { "refgen", "aux", "cfg_ahb" };
+	static const char * const ids[] = { "aux", "cfg_ahb" };
 	struct qmp_pcie *qmp;
-	unsigned int i, j;
+	unsigned int i, j, count = 0;
 
 	if (!phy || phy->ops != &qmp_pcie_phy_ops || phy->power_count != 1)
 		return -EINVAL;
@@ -4749,17 +4748,17 @@ int psyche_qmp_drv_clocks(struct phy *phy, struct clk_bulk_data *out)
 	    !qmp->pipe_clks[0].clk)
 		return -ENODEV;
 
-	/* SM8250 calls the shared PHY_AUX input "aux". Leave MDM_CLKREF on. */
+	/* SM8250 calls the shared PHY_AUX input "aux". Keep MDM_CLKREF and REFGEN on. */
 	for (i = 0; i < ARRAY_SIZE(ids); i++) {
 		for (j = 0; j < ARRAY_SIZE(qmp_pciephy_clk_l); j++)
 			if (!strcmp(qmp->clks[j].id, ids[i]))
 				break;
 		if (j == ARRAY_SIZE(qmp_pciephy_clk_l) || !qmp->clks[j].clk)
 			return -ENOENT;
-		out[i] = qmp->clks[j];
+		out[count++] = qmp->clks[j];
 	}
-	out[i] = qmp->pipe_clks[0];
-	return 0;
+	out[count++] = qmp->pipe_clks[0];
+	return count;
 }
 #endif
 
