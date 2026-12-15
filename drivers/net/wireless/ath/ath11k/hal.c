@@ -1388,10 +1388,14 @@ EXPORT_SYMBOL(ath11k_hal_srng_deinit);
 
 void ath11k_hal_srng_clear(struct ath11k_base *ab)
 {
-	/* No need to memset rdp and wrp memory since each individual
-	 * segment would get cleared in ath11k_hal_srng_src_hw_init()
-	 * and ath11k_hal_srng_dst_hw_init().
+	/* LMAC rings skip hardware init, so their coherent pointers can
+	 * still describe the previous firmware instance after a restart.
 	 */
+	if (ab->hal.rdp.vaddr)
+		memset(ab->hal.rdp.vaddr, 0, sizeof(u32) * HAL_SRNG_RING_ID_MAX);
+	if (ab->hal.wrp.vaddr)
+		memset(ab->hal.wrp.vaddr, 0, sizeof(u32) * HAL_SRNG_NUM_LMAC_RINGS);
+
 	memset(ab->hal.srng_list, 0,
 	       sizeof(ab->hal.srng_list));
 	memset(ab->hal.shadow_reg_addr, 0,

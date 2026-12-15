@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/delay.h>
 #include <linux/ieee80211.h>
 #include <linux/kernel.h>
 #include <linux/skbuff.h>
@@ -330,20 +331,48 @@ static void ath11k_dp_service_mon_ring(struct timer_list *t)
 		  msecs_to_jiffies(interval));
 }
 
+static bool ath11k_dp_mon_status_pending(struct ath11k_base *ab)
+{
+	struct dp_rxdma_ring *ring;
+	struct hal_srng *srng;
+	struct ath11k *ar;
+	bool pending;
+	int i, id;
+
+	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
+		ar = ath11k_ab_to_ar(ab, i);
+		id = ath11k_hw_mac_id_to_srng_id(&ab->hw_params, i);
+		ring = &ar->dp.rx_mon_status_refill_ring[id];
+		srng = &ab->hal.srng_list[ring->refill_buf_ring.ring_id];
+
+		spin_lock_bh(&srng->lock);
+		pending = ath11k_hal_srng_src_num_free(ab, srng, true) > 0;
+		spin_unlock_bh(&srng->lock);
+		if (pending)
+			return true;
+	}
+
+	return false;
+}
+
 static int ath11k_dp_purge_mon_ring(struct ath11k_base *ab)
 {
-	int i, reaped = 0;
+	int i, reaped;
 	unsigned long timeout = jiffies + msecs_to_jiffies(DP_MON_PURGE_TIMEOUT_MS);
 
 	do {
+		reaped = 0;
 		for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++)
 			reaped += ath11k_dp_rx_process_mon_rings(ab, i,
 								 NULL,
 								 DP_MON_SERVICE_BUDGET);
 
-		/* nothing more to reap */
-		if (reaped < DP_MON_SERVICE_BUDGET)
-			return 0;
+		/* NO_DMA consumes budget without advancing the ring head. */
+		if (reaped < DP_MON_SERVICE_BUDGET) {
+			if (!ath11k_dp_mon_status_pending(ab))
+				return 0;
+			usleep_range(500, 1000);
+		}
 
 	} while (time_before(jiffies, timeout));
 
@@ -5293,7 +5322,7 @@ static void ath11k_dp_rx_mon_dest_process(struct ath11k *ar, int mac_id,
 
 	mon_dst_srng = &ar->ab->hal.srng_list[ring_id];
 
-	spin_lock_bh(&pmon->mon_lock);
+	lockdep_assert_held(&pmon->mon_lock);
 
 	spin_lock_bh(&mon_dst_srng->lock);
 	ath11k_hal_srng_access_begin(ar->ab, mon_dst_srng);
@@ -5355,8 +5384,6 @@ static void ath11k_dp_rx_mon_dest_process(struct ath11k *ar, int mac_id,
 	}
 	ath11k_hal_srng_access_end(ar->ab, mon_dst_srng);
 	spin_unlock_bh(&mon_dst_srng->lock);
-
-	spin_unlock_bh(&pmon->mon_lock);
 
 	if (rx_bufs_used) {
 		rx_mon_stats->dest_ppdu_done++;
@@ -5831,9 +5858,12 @@ int ath11k_dp_rx_process_mon_rings(struct ath11k_base *ab, int mac_id,
 
 	if (test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags) &&
 	    ab->hw_params.full_monitor_mode)
-		ret = ath11k_dp_full_mon_process_rx(ab, mac_id, napi, budget);
-	else
-		ret = ath11k_dp_rx_process_mon_status(ab, mac_id, napi, budget);
+		return ath11k_dp_full_mon_process_rx(ab, mac_id, napi, budget);
+
+	/* NAPI and purge share PPDU state across all rings of this pdev. */
+	spin_lock_bh(&ar->dp.mon_data.mon_lock);
+	ret = ath11k_dp_rx_process_mon_status(ab, mac_id, napi, budget);
+	spin_unlock_bh(&ar->dp.mon_data.mon_lock);
 
 	return ret;
 }
@@ -5859,6 +5889,7 @@ int ath11k_dp_rx_pdev_mon_attach(struct ath11k *ar)
 	int ret = 0;
 	u32 n_link_desc = 0;
 
+	spin_lock_init(&pmon->mon_lock);
 	ret = ath11k_dp_rx_pdev_mon_status_attach(ar);
 	if (ret) {
 		ath11k_warn(ar->ab, "pdev_mon_status_attach() failed");
@@ -5886,7 +5917,6 @@ int ath11k_dp_rx_pdev_mon_attach(struct ath11k *ar)
 	}
 	pmon->mon_last_linkdesc_paddr = 0;
 	pmon->mon_last_buf_cookie = DP_RX_DESC_COOKIE_MAX + 1;
-	spin_lock_init(&pmon->mon_lock);
 
 	return 0;
 }

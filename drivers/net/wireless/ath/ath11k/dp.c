@@ -1127,6 +1127,9 @@ static void ath11k_dp_shadow_timer_handler(struct timer_list *t)
 
 	spin_lock_bh(&srng->lock);
 
+	if (!update_timer->init)
+		goto unlock;
+
 	/* when the timer is fired, the handler checks whether there
 	 * are new TX happened. The handler updates HP only when there
 	 * are no TX operations during the timeout interval, and stop
@@ -1141,6 +1144,7 @@ static void ath11k_dp_shadow_timer_handler(struct timer_list *t)
 		ath11k_hal_srng_shadow_update_hp_tp(ab, srng);
 	}
 
+unlock:
 	spin_unlock_bh(&srng->lock);
 }
 
@@ -1151,6 +1155,9 @@ void ath11k_dp_shadow_start_timer(struct ath11k_base *ab,
 	lockdep_assert_held(&srng->lock);
 
 	if (!ab->hw_params.supports_shadow_regs)
+		return;
+
+	if (!update_timer->init)
 		return;
 
 	update_timer->tx_num++;
@@ -1167,13 +1174,36 @@ void ath11k_dp_shadow_start_timer(struct ath11k_base *ab,
 void ath11k_dp_shadow_stop_timer(struct ath11k_base *ab,
 				 struct ath11k_hp_update_timer *update_timer)
 {
+	struct hal_srng *srng;
+
 	if (!ab->hw_params.supports_shadow_regs)
 		return;
 
 	if (!update_timer->init)
 		return;
 
+	srng = &ab->hal.srng_list[update_timer->ring_id];
+	/* Repeated cleanup can run after the SRNG lock has been cleared. */
+	if (!srng->initialized) {
+		timer_delete_sync(&update_timer->timer);
+		update_timer->started = false;
+		return;
+	}
+
+	/* Block both producers and callback rearm while draining. The
+	 * callback needs the SRNG lock, so wait without holding it.
+	 */
+	spin_lock_bh(&srng->lock);
+	update_timer->init = false;
+	update_timer->started = false;
+	spin_unlock_bh(&srng->lock);
+
 	timer_delete_sync(&update_timer->timer);
+
+	/* WoW resume reuses the timer without another setup. */
+	spin_lock_bh(&srng->lock);
+	update_timer->init = true;
+	spin_unlock_bh(&srng->lock);
 }
 
 void ath11k_dp_shadow_init_timer(struct ath11k_base *ab,
@@ -1183,12 +1213,14 @@ void ath11k_dp_shadow_init_timer(struct ath11k_base *ab,
 	if (!ab->hw_params.supports_shadow_regs)
 		return;
 
+	/* Ring setup runs before the first producer can start the timer. */
+	update_timer->started = false;
 	update_timer->tx_num = 0;
 	update_timer->timer_tx_num = 0;
 	update_timer->ab = ab;
 	update_timer->ring_id = ring_id;
 	update_timer->interval = interval;
-	update_timer->init = true;
 	timer_setup(&update_timer->timer,
 		    ath11k_dp_shadow_timer_handler, 0);
+	update_timer->init = true;
 }

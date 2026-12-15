@@ -3118,7 +3118,8 @@ static void ath11k_qmi_msg_fw_init_done_cb(struct qmi_handle *qmi_hdl,
 					      struct ath11k_qmi, handle);
 	struct ath11k_base *ab = qmi->ab;
 
-	ath11k_qmi_driver_event_post(qmi, ATH11K_QMI_EVENT_FW_INIT_DONE, NULL);
+	ath11k_qmi_driver_event_post(qmi, ATH11K_QMI_EVENT_FW_INIT_DONE,
+				     &ab->restart_completed);
 	ath11k_dbg(ab, ATH11K_DBG_QMI, "firmware init done\n");
 }
 
@@ -3217,13 +3218,15 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 	while (!list_empty(&qmi->event_list)) {
 		event = list_first_entry(&qmi->event_list,
 					 struct ath11k_qmi_driver_event, list);
-		list_del(&event->list);
-		spin_unlock(&qmi->event_lock);
-
 		if (test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags)) {
+			list_del(&event->list);
+			spin_unlock(&qmi->event_lock);
 			kfree(event);
 			return;
 		}
+
+		/* Keep the active event visible to resume until dispatch ends. */
+		spin_unlock(&qmi->event_lock);
 
 		switch (event->type) {
 		case ATH11K_QMI_EVENT_SERVER_ARRIVE:
@@ -3259,13 +3262,21 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 
 			break;
 		case ATH11K_QMI_EVENT_FW_INIT_DONE:
-			clear_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
-			if (test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags)) {
-				if (ab->is_reset)
-					ath11k_hal_dump_srng_stats(ab);
-				queue_work(ab->workqueue, &ab->restart_work);
+			spin_lock(&qmi->event_lock);
+			if (!event->data ||
+			    test_bit(ATH11K_FLAG_RESTART_BLOCKED, &ab->dev_flags)) {
+				spin_unlock(&qmi->event_lock);
 				break;
 			}
+
+			clear_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+			if (test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags)) {
+				set_bit(ATH11K_FLAG_RESTART_VALID, &ab->dev_flags);
+				queue_work(ab->workqueue, &ab->restart_work);
+				spin_unlock(&qmi->event_lock);
+				break;
+			}
+			spin_unlock(&qmi->event_lock);
 
 			if (ab->qmi.cal_done == 0 &&
 			    ath11k_core_coldboot_cal_support(ab)) {
@@ -3305,8 +3316,9 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 			ath11k_warn(ab, "invalid qmi event type: %d", event->type);
 			break;
 		}
-		kfree(event);
 		spin_lock(&qmi->event_lock);
+		list_del(&event->list);
+		kfree(event);
 	}
 	spin_unlock(&qmi->event_lock);
 }

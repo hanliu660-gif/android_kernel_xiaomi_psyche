@@ -1186,6 +1186,9 @@ static int ath11k_core_suspend_default(struct ath11k_base *ab)
 {
 	int ret;
 
+	/* Cover aborts before power-down. A real resume reinitializes this. */
+	complete(&ab->restart_completed);
+
 	ret = ath11k_dp_rx_pktlog_stop(ab, true);
 	if (ret) {
 		ath11k_warn(ab, "failed to stop dp rx (and timer) pktlog during suspend: %d\n",
@@ -1211,19 +1214,6 @@ static int ath11k_core_suspend_default(struct ath11k_base *ab)
 
 	ath11k_ce_stop_shadow_timers(ab);
 	ath11k_dp_stop_shadow_timers(ab);
-
-	/* PM framework skips suspend_late/resume_early callbacks
-	 * if other devices report errors in their suspend callbacks.
-	 * However ath11k_core_resume() would still be called because
-	 * here we return success thus kernel put us on dpm_suspended_list.
-	 * Since we won't go through a power down/up cycle, there is
-	 * no chance to call complete(&ab->restart_completed) in
-	 * ath11k_core_restart(), making ath11k_core_resume() timeout.
-	 * So call it here to avoid this issue. This also works in case
-	 * no error happens thus suspend_late/resume_early get called,
-	 * because it will be reinitialized in ath11k_core_resume_early().
-	 */
-	complete(&ab->restart_completed);
 
 	return 0;
 }
@@ -1254,6 +1244,17 @@ int ath11k_core_suspend_late(struct ath11k_base *ab)
 	if (ab->actual_pm_policy == ATH11K_PM_WOW)
 		return 0;
 
+	/* Stop accepting firmware restarts before the transport goes down. */
+	spin_lock(&ab->qmi.event_lock);
+	set_bit(ATH11K_FLAG_RESTART_BLOCKED, &ab->dev_flags);
+	clear_bit(ATH11K_FLAG_RESTART_VALID, &ab->dev_flags);
+	spin_unlock(&ab->qmi.event_lock);
+
+	/* A restart may have passed the gate. Wait without holding its
+	 * locks and keep IRQs live until firmware setup has finished.
+	 */
+	cancel_work_sync(&ab->restart_work);
+
 	ath11k_hif_irq_disable(ab);
 	ath11k_hif_ce_irq_disable(ab);
 
@@ -1265,6 +1266,7 @@ EXPORT_SYMBOL(ath11k_core_suspend_late);
 
 int ath11k_core_resume_early(struct ath11k_base *ab)
 {
+	struct ath11k_qmi_driver_event *event;
 	int ret;
 
 	ret = ath11k_core_continue_suspend_resume(ab);
@@ -1274,7 +1276,20 @@ int ath11k_core_resume_early(struct ath11k_base *ab)
 	if (ab->actual_pm_policy == ATH11K_PM_WOW)
 		return 0;
 
+	/* MHI is down. Drain the QMI receive worker before retiring events
+	 * so even an indication preempted before event_lock is accounted for.
+	 */
+	flush_work(&ab->qmi.handle.work);
+
+	spin_lock(&ab->qmi.event_lock);
+	list_for_each_entry(event, &ab->qmi.event_list, list) {
+		if (event->type == ATH11K_QMI_EVENT_FW_INIT_DONE)
+			event->data = NULL;
+	}
 	reinit_completion(&ab->restart_completed);
+	clear_bit(ATH11K_FLAG_RESTART_BLOCKED, &ab->dev_flags);
+	spin_unlock(&ab->qmi.event_lock);
+
 	ret = ath11k_hif_power_up(ab);
 	if (ret)
 		ath11k_warn(ab, "failed to power up hif during resume: %d\n", ret);
@@ -2491,6 +2506,18 @@ static void ath11k_core_restart(struct work_struct *work)
 	struct ath11k_base *ab = container_of(work, struct ath11k_base, restart_work);
 	int ret;
 
+	/* A restart queued before power-down may only now be running. */
+	spin_lock(&ab->qmi.event_lock);
+	if (!test_bit(ATH11K_FLAG_RESTART_VALID, &ab->dev_flags) ||
+	    work_pending(work)) {
+		spin_unlock(&ab->qmi.event_lock);
+		return;
+	}
+	spin_unlock(&ab->qmi.event_lock);
+
+	if (ab->is_reset)
+		ath11k_hal_dump_srng_stats(ab);
+
 	ret = ath11k_core_reconfigure_on_crash(ab);
 	if (ret) {
 		ath11k_err(ab, "failed to reconfigure driver on crash recovery\n");
@@ -2503,7 +2530,12 @@ static void ath11k_core_restart(struct work_struct *work)
 	if (!ab->is_reset)
 		ath11k_core_post_reconfigure_recovery(ab);
 
-	complete(&ab->restart_completed);
+	/* A requeued invocation owns the new firmware indication. */
+	spin_lock(&ab->qmi.event_lock);
+	if (!work_pending(work) &&
+	    test_and_clear_bit(ATH11K_FLAG_RESTART_VALID, &ab->dev_flags))
+		complete(&ab->restart_completed);
+	spin_unlock(&ab->qmi.event_lock);
 }
 
 static void ath11k_core_reset(struct work_struct *work)
