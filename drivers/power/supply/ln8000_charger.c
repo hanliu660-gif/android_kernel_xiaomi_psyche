@@ -68,6 +68,8 @@ struct ln8000_info {
 	bool chg_en;
 	bool rcp_en;
 	unsigned long chg_en_jiffies;
+	unsigned long status_jiffies;
+	bool status_valid;
 
 	/* Hardware status snapshot */
 	u8 sys_sts;
@@ -486,6 +488,8 @@ static int ln8000_read_status_locked(struct ln8000_info *info)
 		}
 	}
 
+	info->status_jiffies = jiffies;
+	info->status_valid = true;
 	return 0;
 }
 
@@ -557,6 +561,7 @@ int ln8000_psyche_set_charging(bool slave, bool enable)
 		info->chg_en = enable && (info->op_mode == LN8000_OPMODE_SWITCHING);
 		if (info->chg_en)
 			info->chg_en_jiffies = jiffies;
+		info->status_valid = false;
 		dev_info(info->dev, "set_charging(%d) -> chg_en=%d op_mode=%d\n",
 			 enable, info->chg_en, info->op_mode);
 	}
@@ -591,8 +596,10 @@ int ln8000_psyche_set_adc_active(bool slave, bool active)
 
 	mutex_lock(&info->state_lock);
 	ret = ln8000_update_reg(info, LN8000_REG_ADC_CTRL, 0x7 << 5, mode << 5);
-	if (!ret)
+	if (!ret) {
 		ln8000_read_reg(info, LN8000_REG_ADC_CTRL, &info->reg_adc_ctrl);
+		info->status_valid = false;
+	}
 	mutex_unlock(&info->state_lock);
 	return ret;
 }
@@ -648,9 +655,17 @@ static int ln8000_psy_get_prop(struct power_supply *psy,
 			       union power_supply_propval *val)
 {
 	struct ln8000_info *info = power_supply_get_drvdata(psy);
+	unsigned long ttl;
+
+	if (psp == POWER_SUPPLY_PROP_MODEL_NAME) {
+		val->strval = ln8000_dev_name[info->dev_role];
+		return 0;
+	}
 
 	mutex_lock(&info->state_lock);
-	ln8000_read_status_locked(info);
+	ttl = msecs_to_jiffies(info->chg_en ? 250 : 2000);
+	if (!info->status_valid || time_after(jiffies, info->status_jiffies + ttl))
+		ln8000_read_status_locked(info);
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = (info->op_mode == LN8000_OPMODE_SWITCHING) ?
@@ -665,9 +680,6 @@ static int ln8000_psy_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		val->intval = info->tdie_dC;
-		break;
-	case POWER_SUPPLY_PROP_MODEL_NAME:
-		val->strval = ln8000_dev_name[info->dev_role];
 		break;
 	default:
 		mutex_unlock(&info->state_lock);

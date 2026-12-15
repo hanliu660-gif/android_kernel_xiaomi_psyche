@@ -1842,13 +1842,14 @@ static void psyche_plane_put_caps(struct drm_device *dev, void *data)
 
 static int psyche_plane_add_caps(struct drm_plane *plane, const u32 *formats,
 				 u32 num_formats, u32 max_linewidth,
-				 u32 max_upscale, u32 max_downscale)
+				 u32 max_upscale, u32 max_downscale,
+				 bool is_vig)
 {
 	struct drm_device *dev = plane->dev;
 	struct drm_property_blob *blob;
 	struct drm_property *prop;
 	unsigned int i;
-	size_t len, size = 128 + (size_t)num_formats * 5;
+	size_t len, size = 256 + (size_t)num_formats * 5;
 	char *caps;
 	int ret;
 
@@ -1869,8 +1870,9 @@ static int psyche_plane_add_caps(struct drm_plane *plane, const u32 *formats,
 				 f & 0xff, (f >> 8) & 0xff, (f >> 16) & 0xff, f >> 24);
 	}
 	len += scnprintf(caps + len, size - len,
-			 "\nmax_linewidth=%u\nmax_upscale=%u\nmax_downscale=%u\n",
-			 max_linewidth, max_upscale, max_downscale);
+			 "\nmax_linewidth=%u\nmax_upscale=%u\nmax_downscale=%u\n%s",
+			 max_linewidth, max_upscale, max_downscale,
+			 is_vig ? "true_inline_rot_rev=256\n" : "");
 	blob = drm_property_create_blob(dev, len, caps);
 	kfree(caps);
 	if (IS_ERR(blob))
@@ -1992,7 +1994,8 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 		ret = psyche_plane_add_caps(plane, format_list, num_formats,
 					    kms->catalog->caps->max_linewidth,
 					    is_vig ? MAX_UPSCALE_RATIO : 1,
-					    is_vig ? MAX_DOWNSCALE_RATIO : 1);
+					    is_vig ? MAX_DOWNSCALE_RATIO : 1,
+					    is_vig);
 		if (ret)
 			return ERR_PTR(ret);
 	}

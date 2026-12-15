@@ -106,15 +106,39 @@ do { \
 #endif
 static int fts_attach_panel(struct fts_ts_info *info);
 static int fts_detach_panel(struct fts_ts_info *info);
+extern struct fts_ts_info *fts_info;
 static int fts_oplus_gesture_mode;
-static int fts_oplus_double_tap_enable;
+static int fts_oplus_double_tap_master;
+static u32 fts_oplus_double_tap_indep;
+static bool fts_oplus_indep_seen;
+static DEFINE_MUTEX(fts_oplus_gesture_lock);
 static char fts_oplus_coordinate[64] = "0,0:0,0:0,0:0,0:0,0:0,0:0,0\n";
 static DEFINE_SPINLOCK(fts_oplus_coord_lock);
+static DEFINE_MUTEX(fts_state_sync_lock);
+static bool fts_panel_on = true;
+static bool fts_interactive = true;
+
+static void fts_sync_power_state_locked(struct fts_ts_info *info)
+{
+	bool want_active = fts_panel_on && fts_interactive;
+
+	if (!info || !info->event_wq)
+		return;
+	flush_workqueue(info->event_wq);
+	if (want_active && info->sensor_sleep)
+		queue_work(info->event_wq, &info->resume_work);
+	else if (!want_active && !info->sensor_sleep)
+		queue_work(info->event_wq, &info->suspend_work);
+}
 
 static void fts_oplus_set_coord(int type, int x, int y)
 {
 	unsigned long flags;
 
+	if (fts_info && fts_info->board && fts_info->board->support_super_resolution) {
+		x /= 10;
+		y /= 10;
+	}
 	if (x <= 0 || x > 1080)
 		x = 540;
 	if (y <= 0 || y > 2400)
@@ -3841,9 +3865,10 @@ static u8 fts_need_enter_lp_mode(void)
 
 	if (fts_info->aod_status && !fts_info->nonui_status)
 		tmp_value |= FOD_SINGLETAP_EVENT;
-	if ((fts_info->fod_status != -1 && fts_info->fod_status != 100)) {
+	if (fts_info->fod_status > 0 && fts_info->fod_status != 100) {
 		tmp_value |= FOD_LONGPRESS_EVENT;
-		if (fts_info->fod_icon_status && !fts_info->nonui_status)
+		if (!fts_oplus_gesture_mode && fts_info->fod_icon_status &&
+		    !fts_info->nonui_status)
 			tmp_value |= FOD_SINGLETAP_EVENT;
 	}
 	return tmp_value;
@@ -4530,9 +4555,12 @@ static void fts_gesture_event_handler(struct fts_ts_info *info,
 				__clear_bit(0, &info->fod_id);
 			goto gesture_done;
 		} else if (event[2] == GEST_ID_SINGTAP) {
-			logError(1, "%s %s: single tap ! (oplus=%d x=%d y=%d)\n",
-				 tag, __func__, fts_oplus_gesture_mode, x, y);
+			logError(1, "%s %s: single tap ! (oplus=%d aod=%d x=%d y=%d)\n",
+				 tag, __func__, fts_oplus_gesture_mode,
+				 info->aod_status, x, y);
 			if (fts_oplus_gesture_mode) {
+				if (!info->aod_status)
+					goto gesture_done;
 				fts_oplus_set_coord(16, x, y);
 				input_report_key(info->input_dev, KEY_F4, 1);
 				input_sync(info->input_dev);
@@ -6387,18 +6415,67 @@ static ssize_t touchpanel_fod_status_show(struct kobject *kobj,
 	return sysfs_emit(buf, "%d\n", fts_info->fod_status);
 }
 
+static void fts_oplus_sync_gesture_locked(struct fts_ts_info *info)
+{
+	int prev_ge = info->gesture_enabled;
+	int prev_aod = info->aod_status;
+	u8 prev_lp = fts_need_enter_lp_mode();
+	u8 new_lp;
+
+	if (fts_oplus_double_tap_master == 1) {
+		if (fts_oplus_indep_seen) {
+			info->gesture_enabled =
+				(fts_oplus_double_tap_indep & BIT(1)) ? 1 : 0;
+			info->aod_status =
+				(fts_oplus_double_tap_indep & BIT(16)) ? 1 : 0;
+		} else {
+			info->gesture_enabled = 1;
+			info->aod_status = 0;
+		}
+	} else {
+		/* 0 = disabled, 2 = pocket/proximity temporary disable */
+		info->gesture_enabled = 0;
+		info->aod_status = 0;
+	}
+
+	new_lp = fts_need_enter_lp_mode();
+	if ((info->gesture_enabled != prev_ge ||
+	     info->aod_status != prev_aod ||
+	     new_lp != prev_lp) &&
+	    info->resume_bit == 0 && !info->tp_pm_suspend) {
+		fts_mode_handler(info, 0);
+		if (info->gesture_enabled || new_lp)
+			fts_enableInterrupt();
+		else
+			fts_disableInterrupt();
+	}
+}
+
 static ssize_t touchpanel_fod_status_store(struct kobject *kobj,
 					   struct kobj_attribute *attr,
 					   const char *buf, size_t count)
 {
 	int val, ret;
+	u8 prev_lp, new_lp;
 
 	if (!fts_info)
 		return -ENODEV;
 	ret = kstrtoint(buf, 0, &val);
 	if (ret)
 		return ret;
+	mutex_lock(&fts_oplus_gesture_lock);
+	prev_lp = fts_need_enter_lp_mode();
 	fts_set_fod_status(val);
+	new_lp = fts_need_enter_lp_mode();
+	if (new_lp != prev_lp &&
+	    fts_info->resume_bit == 0 && !fts_info->tp_pm_suspend) {
+		fts_mode_handler(fts_info, 0);
+		if (fts_info->gesture_enabled || new_lp)
+			fts_enableInterrupt();
+		else
+			fts_disableInterrupt();
+	}
+	mutex_unlock(&fts_oplus_gesture_lock);
 	return count;
 }
 
@@ -6428,39 +6505,68 @@ static ssize_t touchpanel_double_tap_enable_show(struct kobject *kobj,
 						 struct kobj_attribute *attr,
 						 char *buf)
 {
-	return sysfs_emit(buf, "%d\n", fts_oplus_double_tap_enable);
+	int val;
+
+	mutex_lock(&fts_oplus_gesture_lock);
+	val = fts_oplus_double_tap_master;
+	mutex_unlock(&fts_oplus_gesture_lock);
+	return sysfs_emit(buf, "%d\n", val);
 }
 
 static ssize_t touchpanel_double_tap_enable_store(struct kobject *kobj,
 						  struct kobj_attribute *attr,
 						  const char *buf, size_t count)
 {
-	int val, ret, prev_ge;
+	int val, ret;
 
 	if (!fts_info)
 		return -ENODEV;
-	ret = kstrtoint(buf, 0, &val);
+	ret = kstrtoint(buf, 10, &val);
 	if (ret)
 		return ret;
 
+	mutex_lock(&fts_oplus_gesture_lock);
 	fts_oplus_gesture_mode = 1;
-	fts_oplus_double_tap_enable = val;
-	prev_ge = fts_info->gesture_enabled;
-	if (val == 0 || val == 2) {
-		fts_info->gesture_enabled = 0;
-		fts_info->aod_status = 0;
-	} else if (val == 1) {
-		fts_info->gesture_enabled = 1;
-		fts_info->aod_status = 1;
-	} else {
-		/* ColorOS DOUBLE_TAP_INDEP_NODE bitmask: bit 1=double tap, nonzero=single tap/AOD */
-		fts_info->gesture_enabled = (val & (1 << 1)) ? 1 : 0;
-		fts_info->aod_status = (val != 0) ? 1 : 0;
-	}
-	if (fts_info->gesture_enabled != prev_ge &&
-	    fts_info->resume_bit == 0 && !fts_info->tp_pm_suspend) {
-		fts_mode_handler(fts_info, 0);
-	}
+	fts_oplus_double_tap_master = val;
+	fts_oplus_sync_gesture_locked(fts_info);
+	mutex_unlock(&fts_oplus_gesture_lock);
+	return count;
+}
+
+static ssize_t touchpanel_double_tap_enable_indep_show(
+	struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	u32 mask;
+
+	mutex_lock(&fts_oplus_gesture_lock);
+	mask = fts_oplus_double_tap_indep;
+	mutex_unlock(&fts_oplus_gesture_lock);
+	/* ColorOS parses Node 21 reads as hexadecimal (radix 16). */
+	return sysfs_emit(buf, "%x\n", mask);
+}
+
+static ssize_t touchpanel_double_tap_enable_indep_store(
+	struct kobject *kobj, struct kobj_attribute *attr,
+	const char *buf, size_t count)
+{
+	const char *p = skip_spaces(buf);
+	int base = (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) ? 16 : 10;
+	u32 mask;
+	int ret;
+
+	if (!fts_info)
+		return -ENODEV;
+	/* ColorOS writes Node 21 as decimal String.valueOf(intMask). */
+	ret = kstrtou32(p, base, &mask);
+	if (ret)
+		return ret;
+
+	mutex_lock(&fts_oplus_gesture_lock);
+	fts_oplus_gesture_mode = 1;
+	fts_oplus_double_tap_indep = mask;
+	fts_oplus_indep_seen = true;
+	fts_oplus_sync_gesture_locked(fts_info);
+	mutex_unlock(&fts_oplus_gesture_lock);
 	return count;
 }
 
@@ -6480,9 +6586,11 @@ static ssize_t touchpanel_oplus_gesture_mode_store(struct kobject *kobj,
 	ret = kstrtoint(buf, 0, &val);
 	if (ret)
 		return ret;
+	mutex_lock(&fts_oplus_gesture_lock);
 	fts_oplus_gesture_mode = val ? 1 : 0;
 	if (fts_oplus_gesture_mode && fts_info)
-		fts_info->aod_status = 1;
+		fts_oplus_sync_gesture_locked(fts_info);
+	mutex_unlock(&fts_oplus_gesture_lock);
 	return count;
 }
 
@@ -6496,16 +6604,53 @@ static struct kobj_attribute touchpanel_coordinate_attr =
 static struct kobj_attribute touchpanel_double_tap_enable_attr =
 	__ATTR(double_tap_enable, 0664, touchpanel_double_tap_enable_show,
 	       touchpanel_double_tap_enable_store);
+static struct kobj_attribute touchpanel_double_tap_enable_indep_attr =
+	__ATTR(double_tap_enable_indep, 0664,
+	       touchpanel_double_tap_enable_indep_show,
+	       touchpanel_double_tap_enable_indep_store);
+static ssize_t touchpanel_interactive_show(struct kobject *kobj,
+					   struct kobj_attribute *attr,
+					   char *buf)
+{
+	bool val;
+
+	mutex_lock(&fts_state_sync_lock);
+	val = fts_interactive;
+	mutex_unlock(&fts_state_sync_lock);
+	return sysfs_emit(buf, "%d\n", val ? 1 : 0);
+}
+
+static ssize_t touchpanel_interactive_store(struct kobject *kobj,
+					    struct kobj_attribute *attr,
+					    const char *buf, size_t count)
+{
+	int val, ret;
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	mutex_lock(&fts_state_sync_lock);
+	fts_interactive = (val != 0);
+	fts_sync_power_state_locked(fts_info);
+	mutex_unlock(&fts_state_sync_lock);
+	return count;
+}
+
 static struct kobj_attribute touchpanel_oplus_gesture_mode_attr =
 	__ATTR(oplus_gesture_mode, 0664, touchpanel_oplus_gesture_mode_show,
 	       touchpanel_oplus_gesture_mode_store);
+static struct kobj_attribute touchpanel_interactive_attr =
+	__ATTR(interactive, 0664, touchpanel_interactive_show,
+	       touchpanel_interactive_store);
 
 static struct attribute *fts_touchpanel_attrs[] = {
 	&touchpanel_fod_status_attr.attr,
 	&touchpanel_fp_state_attr.attr,
 	&touchpanel_coordinate_attr.attr,
 	&touchpanel_double_tap_enable_attr.attr,
+	&touchpanel_double_tap_enable_indep_attr.attr,
 	&touchpanel_oplus_gesture_mode_attr.attr,
+	&touchpanel_interactive_attr.attr,
 	NULL,
 };
 
@@ -6908,6 +7053,7 @@ static void fts_resume_work(struct work_struct *work)
 	int retval = 0;
 #endif
 	info = container_of(work, struct fts_ts_info, resume_work);
+	mutex_lock(&fts_oplus_gesture_lock);
 #ifndef CONFIG_FACTORY_BUILD
 	fts_disableInterrupt();
 #ifdef CONFIG_SECURE_TOUCH
@@ -6942,6 +7088,7 @@ static void fts_resume_work(struct work_struct *work)
 	info->sleep_finger = 0;
 
 	fts_enableInterrupt();
+	mutex_unlock(&fts_oplus_gesture_lock);
 #ifdef FTS_XIAOMI_TOUCHFEATURE
 	if (info->palm_sensor_switch && !info->palm_sensor_changed) {
 		fts_palm_sensor_cmd(info->palm_sensor_switch);
@@ -6994,6 +7141,7 @@ static void fts_suspend_work(struct work_struct *work)
 		info->palm_sensor_switch = false;
 	}
 #endif
+	mutex_lock(&fts_oplus_gesture_lock);
 	fts_disableInterrupt();
 	info->resume_bit = 0;
 	fts_mode_handler(info, 0);
@@ -7010,6 +7158,7 @@ static void fts_suspend_work(struct work_struct *work)
 	if (info->gesture_enabled || fts_need_enter_lp_mode())
 		fts_enableInterrupt();
 #endif
+	mutex_unlock(&fts_oplus_gesture_lock);
 #ifdef CONFIG_FTS_BOOST
 	lpm_disable_for_dev(false, EVENT_INPUT);
 #endif
@@ -7027,9 +7176,10 @@ static int fts_panel_enabled(struct drm_panel_follower *follower)
 	struct fts_ts_info *info = container_of(follower, struct fts_ts_info,
 					      panel_follower);
 
-	flush_workqueue(info->event_wq);
-	if (info->sensor_sleep)
-		queue_work(info->event_wq, &info->resume_work);
+	mutex_lock(&fts_state_sync_lock);
+	fts_panel_on = true;
+	fts_sync_power_state_locked(info);
+	mutex_unlock(&fts_state_sync_lock);
 
 	return 0;
 }
@@ -7039,9 +7189,10 @@ static int fts_panel_disabling(struct drm_panel_follower *follower)
 	struct fts_ts_info *info = container_of(follower, struct fts_ts_info,
 					      panel_follower);
 
-	flush_workqueue(info->event_wq);
-	if (!info->sensor_sleep)
-		queue_work(info->event_wq, &info->suspend_work);
+	mutex_lock(&fts_state_sync_lock);
+	fts_panel_on = false;
+	fts_sync_power_state_locked(info);
+	mutex_unlock(&fts_state_sync_lock);
 
 	return 0;
 }
@@ -8953,7 +9104,7 @@ static int fts_probe(struct spi_device *client)
 	info->fod_status = 1;
 	mutex_unlock(&info->fod_mutex);
 #else
-	info->fod_status = 1;
+	info->fod_status = 0;
 #endif
 	info->fod_icon_status = 1;
 	error =

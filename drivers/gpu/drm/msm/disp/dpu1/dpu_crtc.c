@@ -1163,11 +1163,22 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 	int i, p;
 
 	if (psyche_mode) {
+		if (!state->active)
+			return;
 		dspp_mask = cstate->psyche_dspp_dirty;
 		if (drm_atomic_crtc_needs_modeset(state) || dpu_crtc->psyche_dspp_restore) {
 			for (p = 0; p < PSYCHE_DSPP_PROP_MAX; p++) {
 				if (cstate->psyche_dspp_blobs[p])
 					dspp_mask |= BIT(p);
+			}
+		}
+		if (dspp_mask) {
+			struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+
+			dpu_core_perf_crtc_update(crtc, 1);
+			if (!dpu_kms->perf.core_clk_rate) {
+				dpu_crtc->psyche_dspp_restore = true;
+				return;
 			}
 		}
 	}
