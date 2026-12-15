@@ -1,14 +1,15 @@
 # Xiaomi 12X (psyche) · Linux 6.18.32
 
-面向 ColorOS 17 移植的社区内核源码仓库，基于 [Android Common Kernel](https://android.googlesource.com/kernel/common/+/b1e96f99cc54fce82ed2e4f3ddc909e5e25fa5a3)。小米 12X 设备适配、`v1.0.4-6.18.32` 正式版及 `main` 分支最新开发进展均已合入源码。此仓库为纯净 GPL-2.0 内核源码，不含 KernelSU、SUSFS、厂商固件、系统镜像或签名密钥。
+面向 ColorOS 17 移植的社区内核源码仓库，基于 [Android Common Kernel](https://android.googlesource.com/kernel/common/+/b1e96f99cc54fce82ed2e4f3ddc909e5e25fa5a3)。小米 12X 设备适配与 `v1.0.5-6.18.32` 正式版全部内核变更均已合入源码（已剥离开发期诊断代码）。此仓库为纯净 GPL-2.0 内核源码，不含 KernelSU、SUSFS、厂商固件、系统镜像或签名密钥。
 
-## 最新开发进展（`main` / `v1.0.5-dev`）
+## 已发布特性（`v1.0.5-6.18.32`）
 
-- **双向高清通话（Q6Voice & MHI-Sat）**：新增 `mhi_sat.ko`（GLINK ADSP 卫星代理）与 `snd-q6voice.ko`（Q6Voice MVM/CVS/CVP + Voice-MHI 邮箱与 `psyche-audio.dtsi` 语音 DAI），修复 `Q6AFE TX_CODEC_DMA_TX_3` 单声道掩码及 LPASS 硬件投票释放（恢复通话后 ADSP 休眠）。
-- **蓝牙与多媒体**：动态接入 PM8150 `LDO16`（`vddasd`）用于 QCA6390 蓝牙 2.4 GHz 天线开关供电；修复 Venus VoIP IDR 周期、v6 竖屏 `scratch1/outsize` 及 DRC `OUTPUT2` 缓冲区重算；补齐 Type-C sink DR 兼容与 SMB5 `input_suspend` / 过压窗口。
-- **待机与 `s2idle` 省电（持续攻关中）**：启用双 PCIe（QCA6390 / SDX55M）ASPM/PCI-PM L1.1/L1.2、优化 `ath11k` 空闲 `mon_reap_timer` 退避、实现 Wi-Fi PCIe0 L2 挂起与原厂式 `pcie_0_gdsc` 保留态塌陷、实现 SDX55M D0+M3 与 ADSP `pcie_drv` RPMSG 移交、清理 DISPCC/CAMCC/GCC 冗余启动时钟引用并将 CPU→DDR 互联投票标为 `ACTIVE_ONLY`。注：`main` 当前暂含待机深睡硬件排查用诊断代码，将在正式发版前清理剥离。
+- **深度休眠与 5G 基带即时唤醒**：打通 `CXSD` / `DDR` 深度低功耗休眠（清理 USB/GCC/RPMh 启动持票、双 PCIe L1.1/L1.2、Wi-Fi PCIe0 L2 挂起与 `pcie_0_gdsc` 保留态塌陷）；针对 SDX55M 基带实现原厂级 `MHI_STATE_M3_FAST` 快速挂起/恢复、PCIe2 Gen1 ADSP `pcie_drv` 移交、基于 `IRQ_DISABLE_UNLAZY` 的 GICv3 链式 MSI-parent 安全硬唤醒拦截与 L0 门铃/EFS/Mission PHY 切换加固，解决深睡短信/VoNR 来电唤醒延迟与偶发掉基带问题。
+- **Wi-Fi 休眠稳定性修复**：修复 `ath11k` 在 `s2idle` 固件重启后 LMAC 环一致性 `rdp/wrp` 指针未清零与 shadow 定时器 `started` 状态未复位导致的永久断联（`4WAY_HANDSHAKE_TIMEOUT`）问题，修复中止休眠后的重启竞争与空闲 `mon_reap_timer` 退避。
+- **双向高清通话（Q6Voice & MHI-Sat）**：新增 `mhi_sat.ko`（GLINK ADSP 卫星代理）与 `snd-q6voice.ko`（Q6Voice MVM/CVS/CVP + Voice-MHI 邮箱与 `psyche-audio.dtsi` 语音 DAI），修复 `Q6AFE TX_CODEC_DMA_TX_3` 单声道掩码及 LPASS 硬件投票释放。
+- **显示、触控与多媒体**：补齐 DPU VIG `true_inline_rot_rev` 能力与息屏期 DSPP 时钟保护；更新 `fts_touch_spi` 息屏双击/AOD 状态同步与超分坐标换算；完善 QCA6390 蓝牙 `vddasd` 供电、Venus 编解码、Type-C sink DR 兼容与 LN8000 状态缓存。
 
-## 已发布特性（`v1.0.4-6.18.32`）
+## 历史发布特性（`v1.0.4-6.18.32`）
 
 - **显示与首屏**：支持 ABL 首屏连续接管（保留活态 DSI0 PHY/PLL、Trion PLL 与 MDP 时钟），启用 SM8250 DPU DSPP 色彩管理链路（色彩模式、色温调节、环境色自适应）。
 - **快充与温控**：支持小米 PD 3.0 67W PPS 握手、双 LN8000 电荷泵均衡快充与壳温上报。
