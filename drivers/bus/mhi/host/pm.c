@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #ifndef __GENKSYMS__
 #include <linux/of.h>
+#include <linux/pci.h>
 #endif
 #include <linux/slab.h>
 #ifndef __GENKSYMS__
@@ -727,6 +728,55 @@ error_mission_mode:
 	return ret;
 }
 
+/* Check the raw value first: all ones also satisfies MHISTATUS_READY. */
+static int psyche_poll_shutdown(struct mhi_controller *c, u32 offset, u32 mask, u32 value)
+{
+	u32 raw, retry = c->timeout_ms / 25;
+
+	while (retry--) {
+		if (psyche_pcie2_link_state() != PSYCHE_PCIE_LINK_UP ||
+		    mhi_read_reg(c, c->regs, offset, &raw) || raw == U32_MAX)
+			return -ENOLINK;
+		if ((raw & mask) == value)
+			return 0;
+		fsleep(25000);
+	}
+	return -ETIMEDOUT;
+}
+
+static void psyche_modem_reset(struct mhi_controller *c)
+{
+	struct device *dev = &c->mhi_dev->dev;
+	u32 ctrl, ee;
+	int ret;
+
+	if (psyche_pcie2_link_state() != PSYCHE_PCIE_LINK_UP)
+		return;
+	if (c->rddm_image && (mhi_read_reg(c, c->bhi, BHI_EXECENV, &ee) ||
+			      ee == U32_MAX || ee == MHI_EE_RDDM))
+		return;
+	if (mhi_read_reg(c, c->regs, MHICTRL, &ctrl) || ctrl == U32_MAX ||
+	    psyche_pcie2_link_state() != PSYCHE_PCIE_LINK_UP)
+		return;
+	mhi_write_reg(c, c->regs, MHICTRL, ctrl | MHICTRL_RESET_MASK);
+
+	ret = psyche_poll_shutdown(c, MHICTRL, MHICTRL_RESET_MASK, 0);
+	if (ret) {
+		dev_err(dev, "MHI reset failed: %d\n", ret);
+		return;
+	}
+
+	if (psyche_pcie2_link_state() != PSYCHE_PCIE_LINK_UP)
+		return;
+	mhi_write_reg(c, c->bhi, BHI_INTVEC, 0);
+	if (psyche_pcie2_link_state() != PSYCHE_PCIE_LINK_UP ||
+	    mhi_read_reg(c, c->bhi, BHI_EXECENV, &ee) || ee == U32_MAX || MHI_IN_PBL(ee))
+		return;
+	ret = psyche_poll_shutdown(c, MHISTATUS, MHISTATUS_READY_MASK, MHISTATUS_READY_MASK);
+	if (ret)
+		dev_err(dev, "MHI READY failed: %d\n", ret);
+}
+
 /* Handle shutdown transitions */
 static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
 				      bool destroy_device)
@@ -750,6 +800,11 @@ static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
 #endif
 	/* Trigger MHI RESET so that the device will not access host memory */
 	if (!MHI_PM_IN_FATAL_STATE(mhi_cntrl->pm_state)) {
+		if (psyche_is_modem(mhi_cntrl)) {
+			psyche_modem_reset(mhi_cntrl);
+			goto skip_mhi_reset;
+		}
+
 		/* Skip MHI RESET if in RDDM state */
 		if (mhi_cntrl->rddm_image && mhi_get_exec_env(mhi_cntrl) == MHI_EE_RDDM)
 			goto skip_mhi_reset;
@@ -1262,6 +1317,15 @@ static int psyche_m0_blocked(struct device *dev, const char *why)
 	dev_err(dev, "M0 blocked: %s\n", why);
 	return -EIO;
 }
+
+static bool psyche_mhi_rc_resume_ready(struct mhi_controller *mhi_cntrl)
+{
+	if (psyche_is_modem(mhi_cntrl))
+		return psyche_pcie2_resume_ready();
+	if (psyche_is_wifi(mhi_cntrl))
+		return psyche_pcie0_resume_ready();
+	return true;
+}
 #endif
 
 static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
@@ -1374,6 +1438,40 @@ int mhi_pm_resume_force(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(mhi_pm_resume_force);
 
+static void mhi_assert_dev_wake(struct mhi_controller *mhi_cntrl, bool force);
+
+static void psyche_mhi_fast_sync_wake(struct mhi_controller *mhi_cntrl)
+{
+	unsigned long wflags;
+
+	if (likely(!atomic_read(&mhi_cntrl->dev_wake) &&
+		   !atomic_read(&mhi_cntrl->pending_pkts)))
+		return;
+
+	read_lock_bh(&mhi_cntrl->pm_lock);
+	if (atomic_read(&mhi_cntrl->dev_wake) > 0) {
+		if (mhi_cntrl->wake_get == mhi_assert_dev_wake &&
+		    mhi_cntrl->wake_db) {
+			spin_lock_irqsave(&mhi_cntrl->wlock, wflags);
+			if (atomic_read(&mhi_cntrl->dev_wake) > 0 &&
+			    MHI_WAKE_DB_FORCE_SET_VALID(mhi_cntrl->pm_state) &&
+			    !mhi_cntrl->wake_set) {
+				mhi_write_db(mhi_cntrl, mhi_cntrl->wake_db, 1);
+				mhi_cntrl->wake_set = true;
+			}
+			spin_unlock_irqrestore(&mhi_cntrl->wlock, wflags);
+		} else if (mhi_cntrl->pm_state == MHI_PM_M2) {
+			mhi_cntrl->wake_get(mhi_cntrl, true);
+			mhi_cntrl->wake_put(mhi_cntrl, true);
+		}
+	} else if (atomic_read(&mhi_cntrl->pending_pkts) > 0 &&
+		   mhi_cntrl->pm_state == MHI_PM_M2) {
+		mhi_cntrl->wake_get(mhi_cntrl, true);
+		mhi_cntrl->wake_put(mhi_cntrl, true);
+	}
+	read_unlock_bh(&mhi_cntrl->pm_lock);
+}
+
 static void psyche_mhi_fast_unwind(struct mhi_controller *mhi_cntrl,
 				   enum mhi_pm_state saved_pm,
 				   enum mhi_state saved_dev)
@@ -1392,16 +1490,7 @@ static void psyche_mhi_fast_unwind(struct mhi_controller *mhi_cntrl,
 	psyche_mhi_fast_reset_locked(mhi_cntrl);
 	write_unlock_irq(&mhi_cntrl->pm_lock);
 
-	if (saved_pm == MHI_PM_M2 &&
-	    unlikely(atomic_read(&mhi_cntrl->pending_pkts) ||
-		     atomic_read(&mhi_cntrl->dev_wake))) {
-		read_lock_bh(&mhi_cntrl->pm_lock);
-		if (mhi_cntrl->pm_state == MHI_PM_M2) {
-			mhi_cntrl->wake_get(mhi_cntrl, true);
-			mhi_cntrl->wake_put(mhi_cntrl, true);
-		}
-		read_unlock_bh(&mhi_cntrl->pm_lock);
-	}
+	psyche_mhi_fast_sync_wake(mhi_cntrl);
 
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
 	psyche_efs_start(mhi_cntrl, true);
@@ -1421,57 +1510,49 @@ int psyche_mhi_fast_suspend(struct mhi_controller *mhi_cntrl)
 	unsigned long deadline;
 	int i, ret;
 
-	if (!psyche_is_modem(mhi_cntrl))
+	if (!psyche_mhi_fast_supported(mhi_cntrl))
 		return -EOPNOTSUPP;
 
 	/*
-	 * Block new host-originated TX under pm_lock write exclusion so
-	 * in-flight mhi_queue() calls either finish incrementing pending_pkts
-	 * before we drain or observe tx_blocked and abort with -EBUSY.
+	 * Verify controller health before draining in-flight TX. Keep live TX
+	 * unblocked throughout the drain and M2 wait windows so active frames
+	 * are never dropped; tx_blocked and prepared commit atomically under
+	 * pm_lock write exclusion alongside MHI_STATE_M3_FAST below.
 	 */
-	write_lock_irq(&mhi_cntrl->pm_lock);
+	read_lock_bh(&mhi_cntrl->pm_lock);
 	if (mhi_cntrl->pm_state == MHI_PM_DISABLE) {
-		write_unlock_irq(&mhi_cntrl->pm_lock);
+		read_unlock_bh(&mhi_cntrl->pm_lock);
 		return -EINVAL;
 	}
 	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state) ||
-	    psyche_runtime_fatal_active(mhi_cntrl)) {
-		write_unlock_irq(&mhi_cntrl->pm_lock);
+	    psyche_runtime_fatal_active(mhi_cntrl) ||
+	    (psyche_is_modem(mhi_cntrl) && psyche_pcie2_link_state() == PSYCHE_PCIE_LINK_DOWN)) {
+		read_unlock_bh(&mhi_cntrl->pm_lock);
 		return -EIO;
 	}
 	if (mhi_cntrl->ee != MHI_EE_AMSS) {
-		write_unlock_irq(&mhi_cntrl->pm_lock);
+		read_unlock_bh(&mhi_cntrl->pm_lock);
 		return -EINVAL;
 	}
 	if (atomic_read(&mhi_cntrl->dev_wake) ||
 	    (mhi_cntrl->pm_state != MHI_PM_M0 && mhi_cntrl->pm_state != MHI_PM_M2)) {
-		write_unlock_irq(&mhi_cntrl->pm_lock);
+		read_unlock_bh(&mhi_cntrl->pm_lock);
 		return -EBUSY;
 	}
-	psyche_mhi_fast_begin(mhi_cntrl);
-	write_unlock_irq(&mhi_cntrl->pm_lock);
+	read_unlock_bh(&mhi_cntrl->pm_lock);
 
-	/* Drain any in-flight host TX packets before quiescing workers. */
+	/* Drain any in-flight host TX packets without dropping new TX. */
 	deadline = jiffies + msecs_to_jiffies(50);
 	while (atomic_read(&mhi_cntrl->pending_pkts)) {
 		if (MHI_PM_IN_ERROR_STATE(READ_ONCE(mhi_cntrl->pm_state)) ||
-		    psyche_runtime_fatal_active(mhi_cntrl)) {
-			ret = -EIO;
-			goto err_unblock;
-		}
+		    psyche_runtime_fatal_active(mhi_cntrl))
+			return -EIO;
 		if (time_after_eq(jiffies, deadline) ||
-		    psyche_mhi_fast_wake_pending(mhi_cntrl) ||
-		    pm_wakeup_pending()) {
-			ret = -EBUSY;
-			goto err_unblock;
-		}
+		    atomic_read(&mhi_cntrl->dev_wake) ||
+		    pm_wakeup_pending())
+			return -EBUSY;
 		usleep_range(1000, 2000);
 	}
-
-#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
-	psyche_efs_stop(mhi_cntrl, false);
-#endif
-	psyche_mhi_er_poll_pause(mhi_cntrl);
 
 	/*
 	 * Give SDX55M a bounded window to complete an autonomous M1->M2
@@ -1487,10 +1568,22 @@ int psyche_mhi_fast_suspend(struct mhi_controller *mhi_cntrl)
 				   psyche_runtime_fatal_active(mhi_cntrl) ||
 				   atomic_read(&mhi_cntrl->dev_wake) ||
 				   atomic_read(&mhi_cntrl->pending_pkts) ||
-				   psyche_mhi_fast_wake_pending(mhi_cntrl) ||
 				   pm_wakeup_pending(),
 				   msecs_to_jiffies(wait_ms));
 	}
+
+	if (MHI_PM_IN_ERROR_STATE(READ_ONCE(mhi_cntrl->pm_state)) ||
+	    psyche_runtime_fatal_active(mhi_cntrl))
+		return -EIO;
+	if (atomic_read(&mhi_cntrl->pending_pkts) ||
+	    atomic_read(&mhi_cntrl->dev_wake) ||
+	    pm_wakeup_pending())
+		return -EBUSY;
+
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	psyche_efs_stop(mhi_cntrl, false);
+#endif
+	psyche_mhi_er_poll_pause(mhi_cntrl);
 
 	/* Synchronize control and data event tasklets across state commit. */
 	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
@@ -1501,6 +1594,7 @@ int psyche_mhi_fast_suspend(struct mhi_controller *mhi_cntrl)
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state) ||
 	    psyche_runtime_fatal_active(mhi_cntrl) ||
+	    (psyche_is_modem(mhi_cntrl) && psyche_pcie2_link_state() == PSYCHE_PCIE_LINK_DOWN) ||
 	    mhi_cntrl->ee != MHI_EE_AMSS) {
 		ret = -EIO;
 		goto err_unlock_pm;
@@ -1509,7 +1603,6 @@ int psyche_mhi_fast_suspend(struct mhi_controller *mhi_cntrl)
 	    atomic_read(&mhi_cntrl->dev_wake) ||
 	    (mhi_cntrl->pm_state != MHI_PM_M0 && mhi_cntrl->pm_state != MHI_PM_M2) ||
 	    (mhi_cntrl->dev_state != MHI_STATE_M0 && mhi_cntrl->dev_state != MHI_STATE_M2) ||
-	    psyche_mhi_fast_wake_pending(mhi_cntrl) ||
 	    psyche_mhi_has_pending_events(mhi_cntrl) ||
 	    pm_wakeup_pending()) {
 		ret = -EBUSY;
@@ -1536,7 +1629,12 @@ int psyche_mhi_fast_suspend(struct mhi_controller *mhi_cntrl)
 		goto err_unlock_pm;
 	}
 	mhi_cntrl->dev_state = MHI_STATE_M3_FAST;
-	psyche_mhi_fast_commit(mhi_cntrl, saved_pm, saved_dev, saved_wake_set);
+	ret = psyche_mhi_fast_commit(mhi_cntrl, saved_pm, saved_dev, saved_wake_set);
+	if (ret) {
+		mhi_cntrl->pm_state = saved_pm;
+		mhi_cntrl->dev_state = saved_dev;
+		goto err_unlock_pm;
+	}
 	write_unlock_irq(&mhi_cntrl->pm_lock);
 
 	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
@@ -1592,13 +1690,6 @@ err_unlock_pm:
 #endif
 	psyche_mhi_replay_events(mhi_cntrl);
 	return ret;
-
-err_unblock:
-	write_lock_irq(&mhi_cntrl->pm_lock);
-	psyche_mhi_fast_reset_locked(mhi_cntrl);
-	write_unlock_irq(&mhi_cntrl->pm_lock);
-	psyche_mhi_replay_events(mhi_cntrl);
-	return ret;
 }
 EXPORT_SYMBOL_GPL(psyche_mhi_fast_suspend);
 
@@ -1613,7 +1704,7 @@ int psyche_mhi_fast_resume(struct mhi_controller *mhi_cntrl)
 	bool need_hw_m0 = false, need_m0_reconcile = false, ctrl_pending = false;
 	int ret;
 
-	if (!psyche_is_modem(mhi_cntrl))
+	if (!psyche_mhi_fast_supported(mhi_cntrl))
 		return -EOPNOTSUPP;
 
 	if (!psyche_mhi_fast_snapshot(mhi_cntrl, &saved_pm, &saved_dev)) {
@@ -1632,17 +1723,17 @@ int psyche_mhi_fast_resume(struct mhi_controller *mhi_cntrl)
 		return -EIO;
 	}
 
+	/* Preserve M3_FAST and its TX block for recovery on transient access failures. */
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
-	if (!psyche_pcie2_resume_ready()) {
-		psyche_mhi_fast_reset(mhi_cntrl);
-		return psyche_m0_blocked(dev, "fast resume RC/link unavailable");
+	if (!psyche_mhi_rc_resume_ready(mhi_cntrl)) {
+		psyche_m0_blocked(dev, "fast resume RC/link unavailable");
+		return -EHOSTDOWN;
 	}
 #endif
 
 	if (!mhi_cntrl->regs || !mhi_cntrl->bhi ||
 	    mhi_read_reg(mhi_cntrl, mhi_cntrl->bhi, BHI_EXECENV, &raw_ee) ||
 	    mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHISTATUS, &status)) {
-		psyche_mhi_fast_reset(mhi_cntrl);
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
 		return psyche_m0_blocked(dev, "fast resume EE/MHISTATUS read failed");
 #else
@@ -1650,7 +1741,6 @@ int psyche_mhi_fast_resume(struct mhi_controller *mhi_cntrl)
 #endif
 	}
 	if (raw_ee == U32_MAX || status == U32_MAX) {
-		psyche_mhi_fast_reset(mhi_cntrl);
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
 		return psyche_m0_blocked(dev, "fast resume MMIO all ones");
 #else
@@ -1667,14 +1757,23 @@ int psyche_mhi_fast_resume(struct mhi_controller *mhi_cntrl)
 		write_lock_irq(&mhi_cntrl->pm_lock);
 		psyche_mhi_fast_reset_locked(mhi_cntrl);
 		cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_SYS_ERR_DETECT);
-		if (mhi_cntrl->rddm_image)
+		if (cur_state == MHI_PM_SYS_ERR_DETECT)
 			mhi_cntrl->ee = MHI_EE_RDDM;
 		write_unlock_irq(&mhi_cntrl->pm_lock);
-		if (mhi_cntrl->rddm_image && cur_state == MHI_PM_SYS_ERR_DETECT) {
-			mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_EE_RDDM);
-			mhi_uevent_notify(mhi_cntrl, MHI_EE_RDDM);
+		if (cur_state == MHI_PM_SYS_ERR_DETECT) {
+			if (mhi_cntrl->rddm_image) {
+				mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_EE_RDDM);
+				mhi_uevent_notify(mhi_cntrl, MHI_EE_RDDM);
+				wake_up_all(&mhi_cntrl->state_event);
+			} else {
+				mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_FATAL_ERROR);
+				mhi_uevent_notify(mhi_cntrl, MHI_EE_RDDM);
+				wake_up_all(&mhi_cntrl->state_event);
+				mhi_pm_sys_err_handler(mhi_cntrl);
+			}
+		} else {
+			wake_up_all(&mhi_cntrl->state_event);
 		}
-		wake_up_all(&mhi_cntrl->state_event);
 		return -EIO;
 	}
 
@@ -1709,19 +1808,20 @@ int psyche_mhi_fast_resume(struct mhi_controller *mhi_cntrl)
 	}
 
 	write_lock_irq(&mhi_cntrl->pm_lock);
-#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
-	if (!psyche_pcie2_resume_ready()) {
-		psyche_mhi_fast_reset_locked(mhi_cntrl);
-		write_unlock_irq(&mhi_cntrl->pm_lock);
-		return psyche_m0_blocked(dev, "fast resume RC/link unavailable before restore");
-	}
-#endif
 	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state) ||
 	    mhi_cntrl->pm_state != MHI_PM_M3) {
 		psyche_mhi_fast_reset_locked(mhi_cntrl);
 		write_unlock_irq(&mhi_cntrl->pm_lock);
 		return -EIO;
 	}
+
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	if (!psyche_mhi_rc_resume_ready(mhi_cntrl)) {
+		write_unlock_irq(&mhi_cntrl->pm_lock);
+		psyche_m0_blocked(dev, "fast resume RC/link unavailable before restore");
+		return -EHOSTDOWN;
+	}
+#endif
 
 	cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3_EXIT);
 	if (cur_state != MHI_PM_M3_EXIT) {
@@ -1797,15 +1897,7 @@ int psyche_mhi_fast_resume(struct mhi_controller *mhi_cntrl)
 		psyche_mhi_fast_reset_locked(mhi_cntrl);
 		write_unlock_irq(&mhi_cntrl->pm_lock);
 
-		if (unlikely(atomic_read(&mhi_cntrl->pending_pkts) ||
-			     atomic_read(&mhi_cntrl->dev_wake))) {
-			read_lock_bh(&mhi_cntrl->pm_lock);
-			if (mhi_cntrl->pm_state == MHI_PM_M2) {
-				mhi_cntrl->wake_get(mhi_cntrl, true);
-				mhi_cntrl->wake_put(mhi_cntrl, true);
-			}
-			read_unlock_bh(&mhi_cntrl->pm_lock);
-		}
+		psyche_mhi_fast_sync_wake(mhi_cntrl);
 
 		psyche_mhi_er_poll_resume(mhi_cntrl);
 		psyche_mhi_replay_events(mhi_cntrl);
@@ -1819,6 +1911,27 @@ int psyche_mhi_fast_resume(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(psyche_mhi_fast_resume);
 
+bool psyche_mhi_is_operational(struct mhi_controller *mhi_cntrl)
+{
+	bool ok;
+
+	if (!mhi_cntrl)
+		return false;
+
+	read_lock_bh(&mhi_cntrl->pm_lock);
+	ok = (mhi_cntrl->pm_state == MHI_PM_M0 ||
+	      mhi_cntrl->pm_state == MHI_PM_M2) &&
+	     (mhi_cntrl->dev_state == MHI_STATE_M0 ||
+	      mhi_cntrl->dev_state == MHI_STATE_M2) &&
+	     mhi_cntrl->ee == MHI_EE_AMSS &&
+	     !psyche_mhi_fast_is_prepared(mhi_cntrl) &&
+	     !psyche_runtime_fatal_active(mhi_cntrl);
+	read_unlock_bh(&mhi_cntrl->pm_lock);
+
+	return ok;
+}
+EXPORT_SYMBOL_GPL(psyche_mhi_is_operational);
+
 int __mhi_device_get_sync(struct mhi_controller *mhi_cntrl)
 {
 	int ret;
@@ -1831,8 +1944,7 @@ int __mhi_device_get_sync(struct mhi_controller *mhi_cntrl)
 	}
 	mhi_cntrl->wake_get(mhi_cntrl, true);
 	if (MHI_PM_IN_SUSPEND_STATE(mhi_cntrl->pm_state)) {
-		if (unlikely(psyche_mhi_fast_is_prepared(mhi_cntrl))) {
-			psyche_mhi_fast_mark_wake(mhi_cntrl, false);
+		if (unlikely(psyche_mhi_fast_try_wake(mhi_cntrl, false))) {
 			psyche_mhi_hard_wake(mhi_cntrl);
 		} else {
 			mhi_trigger_resume(mhi_cntrl);
@@ -2015,8 +2127,20 @@ static void __mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful,
 {
 	enum mhi_pm_state cur_state, transition_state;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+	int ret;
 
 	mutex_lock(&mhi_cntrl->pm_mutex);
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	/*
+	 * On forced unbind, isolate the disconnected modem before dropping
+	 * the TX block or waking clients that may unmap their buffers.
+	 */
+	if (!graceful && psyche_is_modem(mhi_cntrl) &&
+	    pci_dev_is_disconnected(to_pci_dev(mhi_cntrl->cntrl_dev))) {
+		psyche_mission_bar(mhi_cntrl, true);
+		psyche_mission_quiesce(mhi_cntrl->cntrl_dev);
+	}
+#endif
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	psyche_mhi_fast_reset_locked(mhi_cntrl);
 	cur_state = mhi_cntrl->pm_state;
@@ -2050,16 +2174,15 @@ static void __mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful,
 
 	mhi_uevent_notify(mhi_cntrl, mhi_cntrl->ee);
 
-	if (destroy_device)
-		mhi_queue_state_transition(mhi_cntrl,
-					   DEV_ST_TRANSITION_DISABLE_DESTROY_DEVICE);
-	else
-		mhi_queue_state_transition(mhi_cntrl,
-					   DEV_ST_TRANSITION_DISABLE);
+	ret = mhi_queue_state_transition(mhi_cntrl, destroy_device ?
+					 DEV_ST_TRANSITION_DISABLE_DESTROY_DEVICE :
+					 DEV_ST_TRANSITION_DISABLE);
 
-	/* Wait for shutdown to complete */
+	/* Wait for shutdown to complete even if allocating the work item failed. */
 	psyche_mhi_er_poll_stop(mhi_cntrl);
 	flush_work(&mhi_cntrl->st_worker);
+	if (ret && psyche_is_modem(mhi_cntrl))
+		mhi_pm_disable_transition(mhi_cntrl, destroy_device);
 
 	disable_irq(mhi_cntrl->irq[0]);
 }
@@ -2155,8 +2278,7 @@ void mhi_device_put(struct mhi_device *mhi_dev)
 	mhi_dev->dev_wake--;
 	read_lock_bh(&mhi_cntrl->pm_lock);
 	if (MHI_PM_IN_SUSPEND_STATE(mhi_cntrl->pm_state)) {
-		if (unlikely(psyche_mhi_fast_is_prepared(mhi_cntrl))) {
-			psyche_mhi_fast_mark_wake(mhi_cntrl, false);
+		if (unlikely(psyche_mhi_fast_try_wake(mhi_cntrl, false))) {
 			psyche_mhi_hard_wake(mhi_cntrl);
 		} else {
 			mhi_trigger_resume(mhi_cntrl);

@@ -117,6 +117,9 @@ int __ieee80211_suspend(struct ieee80211_hw *hw, struct cfg80211_wowlan *wowlan)
 		if (err < 0) {
 			local->quiescing = false;
 			local->wowlan = false;
+			local->suspending = false;
+			/* Pairs with local->suspending check in mlme probing. */
+			mb();
 			if (ieee80211_hw_check(hw, AMPDU_AGGREGATION)) {
 				lockdep_assert_wiphy(local->hw.wiphy);
 				list_for_each_entry(sta,
@@ -124,6 +127,7 @@ int __ieee80211_suspend(struct ieee80211_hw *hw, struct cfg80211_wowlan *wowlan)
 					clear_sta_flag(sta, WLAN_STA_BLOCK_BA);
 				}
 			}
+			mod_timer(&local->sta_cleanup, jiffies + 1);
 			ieee80211_wake_queues_by_reason(hw,
 					IEEE80211_MAX_QUEUE_MAP,
 					IEEE80211_QUEUE_STOP_REASON_SUSPEND,

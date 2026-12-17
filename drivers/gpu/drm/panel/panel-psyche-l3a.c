@@ -26,6 +26,7 @@
 #include <drm/drm_probe_helper.h>
 #include <video/mipi_display.h>
 
+#include "../msm/msm_drv.h"
 #include "psyche_l3a_lhbm_alpha.h"
 
 static bool vendor_dcs_packets = true;
@@ -486,43 +487,81 @@ static int psyche_l3a_apply_lhbm_locked(struct l3a_mp_42_02_0a_dsc *ctx,
 	return dsi_ctx.accum_err;
 }
 
-static int psyche_l3a_apply_fps_locked(struct l3a_mp_42_02_0a_dsc *ctx, u32 fps)
+static void psyche_l3a_send_group(struct mipi_dsi_multi_context *ctx,
+				  const struct mipi_dsi_msg *msgs, size_t count, bool batch)
+{
+	size_t i;
+
+	if (ctx->accum_err)
+		return;
+
+	if (IS_BUILTIN(CONFIG_DRM_MSM) && IS_ENABLED(CONFIG_DRM_MSM_DSI) && batch) {
+		ctx->accum_err = msm_dsi_host_cmd_tx_batch(ctx->dsi->host, msgs, count);
+		return;
+	}
+
+	for (i = 0; i < count && !ctx->accum_err; i++) {
+		const u8 *buf = msgs[i].tx_buf;
+
+		if (msgs[i].tx_len == 2)
+			psyche_dcs_vendor_write2(ctx, buf[0], buf[1]);
+		else
+			mipi_dsi_dcs_write_buffer_multi(ctx, buf, msgs[i].tx_len);
+	}
+}
+
+static void psyche_l3a_high_fps(struct mipi_dsi_multi_context *ctx, bool hz120,
+				bool seamless)
+{
+	const u8 payload[][6] = {
+		{ 0x2f, hz120 ? 0x02 : 0x03 },
+		{ 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00 },
+		{ 0x6f, hz120 ? 0x09 : 0x0a },
+		{ 0xc0, hz120 ? 0x20 : 0x01 },
+		{ 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x02 },
+		{ 0xcc, 0x30 },
+		{ 0xce, 0x01 },
+		{ 0xcc, 0x00 },
+	};
+	struct mipi_dsi_msg msgs[ARRAY_SIZE(payload)] = {};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(payload); i++) {
+		msgs[i].channel = ctx->dsi->channel;
+		msgs[i].type = MIPI_DSI_DCS_LONG_WRITE;
+		msgs[i].flags = MIPI_DSI_MSG_USE_LPM;
+		msgs[i].tx_buf = payload[i];
+		msgs[i].tx_len = payload[i][0] == 0xf0 ? 6 : 2;
+	}
+
+	/* In the stock table only 2F, CE and the final CC carry LAST. */
+	psyche_l3a_send_group(ctx, msgs, 1, seamless);
+	if (ctx->accum_err)
+		return;
+	psyche_l3a_send_group(ctx, msgs + 1, 6, seamless);
+	if (ctx->accum_err)
+		return;
+
+	usleep_range(10000, 10100);
+	psyche_l3a_send_group(ctx, msgs + 7, 1, seamless);
+}
+
+static int psyche_l3a_apply_fps_locked(struct l3a_mp_42_02_0a_dsc *ctx, u32 fps,
+				       bool seamless)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	unsigned long saved_flags;
 
 	if (!ctx->prepared)
 		return 0;
 
-	if (fps >= 120) {
-		/* Stock timing@2 (120Hz) qcom,mdss-dsi-timing-switch-command */
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x2f, 0x02);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0,
-					     0x55, 0xaa, 0x52, 0x08, 0x00);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6f, 0x09);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc0, 0x20);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0,
-					     0x55, 0xaa, 0x52, 0x08, 0x02);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xcc, 0x30);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xce, 0x01);
-		mipi_dsi_msleep(&dsi_ctx, 10);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xcc, 0x00);
+	saved_flags = ctx->dsi->mode_flags;
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	if (fps >= 90) {
+		psyche_l3a_high_fps(&dsi_ctx, fps >= 120, seamless);
 		if (!dsi_ctx.accum_err)
-			ctx->current_fps = 120;
-	} else if (fps >= 90) {
-		/* Stock timing@1 (90Hz) qcom,mdss-dsi-timing-switch-command */
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x2f, 0x03);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0,
-					     0x55, 0xaa, 0x52, 0x08, 0x00);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6f, 0x0a);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc0, 0x01);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0,
-					     0x55, 0xaa, 0x52, 0x08, 0x02);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xcc, 0x30);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xce, 0x01);
-		mipi_dsi_msleep(&dsi_ctx, 10);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xcc, 0x00);
-		if (!dsi_ctx.accum_err)
-			ctx->current_fps = 90;
+			ctx->current_fps = fps >= 120 ? 120 : 90;
 	} else {
 		/* Stock timing@0 (60Hz) qcom,mdss-dsi-timing-switch-command */
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x2f, 0x01);
@@ -531,6 +570,10 @@ static int psyche_l3a_apply_fps_locked(struct l3a_mp_42_02_0a_dsc *ctx, u32 fps)
 			ctx->current_fps = 60;
 	}
 
+	if (dsi_ctx.accum_err)
+		ctx->current_fps = 0;
+
+	ctx->dsi->mode_flags = saved_flags;
 	return dsi_ctx.accum_err;
 }
 
@@ -544,7 +587,6 @@ static bool psyche_l3a_is_prepared_cb(void)
 static int psyche_l3a_seamless_set_fps_cb(u32 fps)
 {
 	struct l3a_mp_42_02_0a_dsc *ctx = READ_ONCE(g_psyche_panel_ctx);
-	unsigned long saved_flags;
 	int ret;
 
 	if (!ctx)
@@ -560,11 +602,7 @@ static int psyche_l3a_seamless_set_fps_cb(u32 fps)
 		return 0;
 	}
 
-	/* Send stock timing-switch DCS sequence in HS mode (matching 4.19 dsi_hs_mode). */
-	saved_flags = ctx->dsi->mode_flags;
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	ret = psyche_l3a_apply_fps_locked(ctx, fps);
-	ctx->dsi->mode_flags = saved_flags;
+	ret = psyche_l3a_apply_fps_locked(ctx, fps, true);
 	mutex_unlock(&ctx->lock);
 
 	if (ret)
@@ -1142,7 +1180,7 @@ static int l3a_mp_42_02_0a_dsc_prepare(struct drm_panel *panel)
 		{
 			u32 want_fps = psyche_l3a_target_fps(ctx);
 
-			if (want_fps != 60 && psyche_l3a_apply_fps_locked(ctx, want_fps))
+			if (want_fps != 60 && psyche_l3a_apply_fps_locked(ctx, want_fps, false))
 				dev_warn(dev, "L3A %uHz switch failed\n", want_fps);
 		}
 		if (ctx->dc_enabled && psyche_l3a_apply_dc_locked(ctx, true))
@@ -1216,7 +1254,7 @@ static int l3a_mp_42_02_0a_dsc_enable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->lock);
 	if (ctx->prepared && want_fps != ctx->current_fps) {
-		if (psyche_l3a_apply_fps_locked(ctx, want_fps))
+		if (psyche_l3a_apply_fps_locked(ctx, want_fps, false))
 			dev_warn(&ctx->dsi->dev, "L3A enable %uHz switch failed\n", want_fps);
 	}
 	mutex_unlock(&ctx->lock);

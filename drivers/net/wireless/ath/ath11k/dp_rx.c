@@ -932,6 +932,9 @@ static int ath11k_dp_rx_link_desc_return(struct ath11k_base *ab,
 	u32 *desc;
 	int ret = 0;
 
+	if (unlikely(test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags)))
+		return -ESHUTDOWN;
+
 	srng = &ab->hal.srng_list[dp->wbm_desc_rel_ring.ring_id];
 
 	spin_lock_bh(&srng->lock);
@@ -991,6 +994,22 @@ void ath11k_peer_frags_flush(struct ath11k *ar, struct ath11k_peer *peer)
 
 		ath11k_dp_rx_frags_cleanup(rx_tid, true);
 	}
+}
+
+void ath11k_dp_rx_frags_flush_all(struct ath11k *ar)
+{
+	struct ath11k_base *ab = ar->ab;
+	struct ath11k_peer *peer;
+
+	lockdep_assert_held(&ar->conf_mutex);
+
+	spin_lock_bh(&ab->base_lock);
+	list_for_each_entry(peer, &ab->peers, list) {
+		if (peer->pdev_idx != ar->pdev_idx || !peer->dp_setup_done)
+			continue;
+		ath11k_peer_frags_flush(ar, peer);
+	}
+	spin_unlock_bh(&ab->base_lock);
 }
 
 void ath11k_peer_rx_tid_cleanup(struct ath11k *ar, struct ath11k_peer *peer)

@@ -5988,7 +5988,11 @@ struct wmi_wow_add_del_event_cmd {
 	u32 vdev_id;
 	u32 is_add;
 	u32 event_bitmap;
+	u32 event_bitmap_ext[3];
 } __packed;
+
+#define WMI_WOW_FLAG_DRV_WOW		BIT(4)
+#define WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW	BIT(5)
 
 struct wmi_wow_enable_cmd {
 	u32 tlv_header;

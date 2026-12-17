@@ -4,12 +4,12 @@
 #include <linux/ioport.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/rpmsg.h>
 #include <linux/sizes.h>
 #include "internal.h"
-#include "mhi_sat.h"
 
 #define SAT_CMD		0xc
 #define SAT_EVENT	0xe
@@ -79,15 +79,20 @@ static u16 next_seq(void)
 	return sat.seq;
 }
 
-static int sat_send(struct sat_header *hdr, u16 msg, u16 seq, u16 reply, int size)
+static void sat_init_header(struct sat_header *hdr, u16 msg, u16 seq, u16 reply, int size)
 {
-	int ret;
-
 	*hdr = (struct sat_header) {
 		.major = cpu_to_le16(1), .msg = cpu_to_le16(msg),
 		.seq = cpu_to_le16(seq), .reply = cpu_to_le16(reply),
 		.size = cpu_to_le16(size), .device = cpu_to_le32(SAT_ID),
 	};
+}
+
+static int sat_send(struct sat_header *hdr, u16 msg, u16 seq, u16 reply, int size)
+{
+	int ret;
+
+	sat_init_header(hdr, msg, seq, reply, size);
 	ret = rpmsg_send(sat.rpdev->ept, hdr, sizeof(*hdr) + size);
 	if (ret)
 		dev_err(&sat.rpdev->dev, "satellite send failed: %d\n", ret);
@@ -326,21 +331,26 @@ static void sat_error(struct work_struct *work)
 
 	static_assert(sizeof(pkt) == 40);
 	guard(mutex)(&sat_lock);
-	if (!sat.connected || sat.failed)
+	if (system_state > SYSTEM_RUNNING || !sat.rpdev || !sat.connected || sat.failed)
 		return;
 	sat.failed = true;
 	pkt.e.dword[0] = cpu_to_le32(0xff000000);
 	pkt.e.dword[1] = cpu_to_le32(0x200000);
-	sat_send(&pkt.hdr, SAT_EVENT, next_seq(), U16_MAX, sizeof(pkt.e));
+	sat_init_header(&pkt.hdr, SAT_EVENT, next_seq(), U16_MAX, sizeof(pkt.e));
+	rpmsg_trysend(sat.rpdev->ept, &pkt, sizeof(pkt));
 }
 static DECLARE_WORK(error_work, sat_error);
 
-void mhi_sat_fatal(struct mhi_controller *ctrl)
+static int sat_fatal_notify(struct notifier_block *nb, unsigned long event, void *ctrl)
 {
 	if (ctrl == READ_ONCE(sat.ctrl))
 		queue_work(sat_wq, &error_work);
+	return NOTIFY_OK;
 }
-EXPORT_SYMBOL_GPL(mhi_sat_fatal);
+
+static struct notifier_block sat_fatal_nb = {
+	.notifier_call = sat_fatal_notify,
+};
 
 static void sat_status(struct mhi_device *dev, enum mhi_callback reason)
 {
@@ -353,18 +363,21 @@ static void sat_disconnect(bool modem)
 	struct sat_mapping *map, *tmp;
 	int i;
 
-	if (modem && sat.connected) {
+	if (modem && sat.connected && sat.rpdev && system_state <= SYSTEM_RUNNING &&
+	    sat.ctrl && !MHI_PM_IN_FATAL_STATE(READ_ONCE(sat.ctrl->pm_state))) {
 		struct {
 			struct sat_header hdr;
 			struct mhi_ring_element e;
 		} pkt = {};
+		u32 timeout = min_t(u32, sat.ctrl->timeout_ms, 1000);
 		u16 seq = next_seq();
 
 		reinit_completion(&ack);
 		WRITE_ONCE(sat.pending, seq);
 		pkt.e.dword[1] = cpu_to_le32(0xff0000);
-		if (!sat_send(&pkt.hdr, SAT_CMD, seq, U16_MAX, sizeof(pkt.e)) &&
-		    !wait_for_completion_timeout(&ack, msecs_to_jiffies(sat.ctrl->timeout_ms)))
+		sat_init_header(&pkt.hdr, SAT_CMD, seq, U16_MAX, sizeof(pkt.e));
+		if (!rpmsg_trysend(sat.rpdev->ept, &pkt, sizeof(pkt)) &&
+		    !wait_for_completion_timeout(&ack, msecs_to_jiffies(timeout)))
 			dev_warn(&sat.rpdev->dev, "SYS_ERR_CMD timeout\n");
 		WRITE_ONCE(sat.pending, 0);
 	}
@@ -489,9 +502,14 @@ static int __init sat_init(void)
 	ret = register_rpmsg_driver(&sat_rpmsg);
 	if (ret)
 		goto destroy;
+	ret = atomic_notifier_chain_register(&mhi_sat_fatal_chain, &sat_fatal_nb);
+	if (ret)
+		goto unregister_rpmsg;
 	ret = mhi_driver_register(&sat_driver);
 	if (!ret)
 		return 0;
+	atomic_notifier_chain_unregister(&mhi_sat_fatal_chain, &sat_fatal_nb);
+unregister_rpmsg:
 	unregister_rpmsg_driver(&sat_rpmsg);
 destroy:
 	destroy_workqueue(sat_wq);
@@ -501,6 +519,7 @@ module_init(sat_init);
 
 static void __exit sat_exit(void)
 {
+	atomic_notifier_chain_unregister(&mhi_sat_fatal_chain, &sat_fatal_nb);
 	mhi_driver_unregister(&sat_driver);
 	unregister_rpmsg_driver(&sat_rpmsg);
 	destroy_workqueue(sat_wq);

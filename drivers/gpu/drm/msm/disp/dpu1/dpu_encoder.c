@@ -21,6 +21,7 @@
 #include <drm/drm_framebuffer.h>
 
 #include "msm_drv.h"
+#include "dsi/dsi.h"
 #include "dpu_kms.h"
 #include "dpu_hwio.h"
 #include "dpu_core_perf.h"
@@ -2957,6 +2958,61 @@ int dpu_encoder_wait_for_tx_complete(struct drm_encoder *drm_enc)
 				return ret;
 		}
 	}
+
+	return ret;
+}
+
+int dpu_encoder_seamless_mode_set(struct drm_encoder *drm_enc,
+				  const struct drm_display_mode *adj_mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	const struct msm_display_info *info = &dpu_enc->disp_info;
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct dpu_encoder_phys *phys;
+	struct msm_dsi *dsi;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_DRM_MSM_DSI) || info->intf_type != INTF_DSI ||
+	    !info->is_cmd_mode || info->num_of_h_tiles != 1 ||
+	    info->h_tile_instance[0] >= ARRAY_SIZE(priv->kms->dsi))
+		return -EOPNOTSUPP;
+
+	dsi = priv->kms->dsi[info->h_tile_instance[0]];
+	guard(mutex)(&dpu_enc->enc_lock);
+	phys = dpu_enc->cur_master;
+	if (!dsi || !dsi->host || !dpu_enc->enabled || !phys ||
+	    phys->enable_state != DPU_ENC_ENABLED) {
+		DPU_ERROR("encoder %u disabled or missing DSI link\n", DRMID(drm_enc));
+		return -ENODEV;
+	}
+
+	/* The commit PM reference prevents runtime resume re-entering enc_lock. */
+	if (!pm_runtime_active(&phys->dpu_kms->pdev->dev) || !phys->irq[INTR_IDX_PINGPONG])
+		return -EIO;
+
+	ret = dpu_encoder_wait_for_tx_complete(drm_enc);
+	if (!ret && atomic_read(&phys->pending_kickoff_cnt))
+		ret = -EBUSY;
+	if (ret) {
+		DPU_ERROR("encoder %u PP_DONE wait failed: %d\n", DRMID(drm_enc), ret);
+		return ret;
+	}
+
+	/* No frame is in flight; PP_DONE cannot re-arm delayed_off_work. */
+	cancel_delayed_work_sync(&dpu_enc->delayed_off_work);
+	if (READ_ONCE(dpu_enc->rc_state) == DPU_ENC_RC_STATE_IDLE) {
+		ret = dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_KICKOFF);
+		if (ret)
+			return ret;
+	}
+
+	guard(mutex)(&dpu_enc->rc_lock);
+	ret = dpu_encoder_phys_cmd_seamless_mode_set(phys, adj_mode);
+	if (!ret)
+		msm_dsi_seamless_mode_set(dsi, adj_mode);
+	else if (dpu_enc->rc_state == DPU_ENC_RC_STATE_ON &&
+		 !READ_ONCE(dpu_enc->frame_busy_mask[0]))
+		dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_FRAME_DONE);
 
 	return ret;
 }

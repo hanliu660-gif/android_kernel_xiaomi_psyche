@@ -12,6 +12,7 @@
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iommu.h>
+#include <linux/ktime.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -20,7 +21,8 @@
 #include <linux/suspend.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
-#include "mhi_sat.h"
+#include "../../../soc/qcom/psyche-pcie.h"
+#include "internal.h"
 
 #define MHI_PCI_DEFAULT_BAR_NUM 0
 
@@ -1210,6 +1212,7 @@ enum mhi_pci_device_status {
 	MHI_PCI_DEV_STARTED,
 	MHI_PCI_DEV_SUSPENDED,
 	MHI_PCI_DEV_KEEP_D0,
+	MHI_PCI_DEV_DMA_UNSAFE,
 };
 
 struct mhi_pci_device {
@@ -1244,15 +1247,23 @@ static void mhi_pci_write_reg(struct mhi_controller *mhi_cntrl,
 	writel(val, addr);
 }
 
+static bool psyche_is_modem_pci(struct pci_dev *pdev);
+
 static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 			      enum mhi_callback cb)
 {
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	struct mhi_pci_device *m = pci_get_drvdata(pdev);
 
-	/* Nothing to do for now */
 	switch (cb) {
 	case MHI_CB_FATAL_ERROR:
 		mhi_sat_fatal(mhi_cntrl);
+		if (psyche_is_modem_pci(pdev) &&
+		    MHI_PM_IN_FATAL_STATE(READ_ONCE(mhi_cntrl->pm_state))) {
+			if (!READ_ONCE(m->removing))
+				queue_work(system_long_wq, &m->recovery_work);
+			break;
+		}
 		fallthrough;
 	case MHI_CB_SYS_ERROR:
 		dev_warn(&pdev->dev, "firmware crashed (%u)\n", cb);
@@ -1291,6 +1302,41 @@ static bool mhi_pci_is_alive(struct mhi_controller *mhi_cntrl)
 
 	if (vendor == (u16) ~0 || vendor == 0)
 		return false;
+
+	return true;
+}
+
+static bool psyche_sdx55m_can_probe(struct pci_dev *pdev, struct mhi_controller *mhi_cntrl)
+{
+	return pdev->current_state != PCI_D3cold && !pci_channel_offline(pdev) &&
+	       psyche_pcie2_link_state() == PSYCHE_PCIE_LINK_UP &&
+	       !MHI_PM_IN_FATAL_STATE(READ_ONCE(mhi_cntrl->pm_state));
+}
+
+static bool psyche_sdx55m_hw_accessible(struct pci_dev *pdev, struct mhi_controller *mhi_cntrl)
+{
+	return psyche_sdx55m_can_probe(pdev, mhi_cntrl) && mhi_pci_is_alive(mhi_cntrl);
+}
+
+static bool psyche_sdx55m_wait_hw_accessible(struct pci_dev *pdev,
+					     struct mhi_controller *mhi_cntrl,
+					     unsigned int timeout_ms)
+{
+	ktime_t deadline;
+
+	if (psyche_sdx55m_hw_accessible(pdev, mhi_cntrl))
+		return true;
+
+	deadline = ktime_add_ms(ktime_get(), timeout_ms);
+	do {
+		if (pdev->current_state == PCI_D3cold || pci_channel_offline(pdev) ||
+		    MHI_PM_IN_FATAL_STATE(READ_ONCE(mhi_cntrl->pm_state)) ||
+		    psyche_pcie2_link_state() == PSYCHE_PCIE_LINK_DOWN ||
+		    !ktime_before(ktime_get(), deadline))
+			return false;
+
+		usleep_range(500, 1000);
+	} while (!psyche_sdx55m_hw_accessible(pdev, mhi_cntrl));
 
 	return true;
 }
@@ -1394,24 +1440,31 @@ static struct device psyche_subsys0_dev = {
 };
 
 static bool psyche_esoc_registered;
+static bool psyche_subsys_registered;
 static struct page *psyche_msi_sink_page;
+
+static bool psyche_register_compat_dev(struct device *dev, const char *name)
+{
+	if (bus_register(dev->bus))
+		return false;
+	dev_set_name(dev, "%s", name);
+	if (device_register(dev)) {
+		put_device(dev);
+		bus_unregister(dev->bus);
+		return false;
+	}
+	return true;
+}
 
 static void psyche_sdx55m_register_esoc_sysfs(struct device *parent)
 {
-	if (psyche_esoc_registered)
+	if (psyche_esoc_registered || psyche_subsys_registered)
 		return;
-	if (bus_register(&psyche_esoc_bus) == 0) {
-		dev_set_name(&psyche_esoc0_dev, "esoc0");
-		if (device_register(&psyche_esoc0_dev) != 0)
-			put_device(&psyche_esoc0_dev);
-	}
-	if (bus_register(&psyche_msm_subsys_bus) == 0) {
-		dev_set_name(&psyche_subsys0_dev, "subsys0");
-		if (device_register(&psyche_subsys0_dev) != 0)
-			put_device(&psyche_subsys0_dev);
-	}
-	psyche_esoc_registered = true;
-	dev_info(parent, "psyche sdx55m: registered esoc0 & msm_subsys/subsys0 compat sysfs\n");
+
+	psyche_esoc_registered = psyche_register_compat_dev(&psyche_esoc0_dev, "esoc0");
+	psyche_subsys_registered = psyche_register_compat_dev(&psyche_subsys0_dev, "subsys0");
+	if (!psyche_esoc_registered || !psyche_subsys_registered)
+		dev_warn(parent, "SDX55M compat sysfs registration incomplete\n");
 }
 
 static bool psyche_is_sdx55m(struct pci_dev *pdev)
@@ -1425,6 +1478,31 @@ static bool psyche_is_modem_pci(struct pci_dev *pdev)
 	return psyche_is_sdx55m(pdev) &&
 	       pci_domain_nr(pdev->bus) == 2 &&
 	       !strcmp(pci_name(pdev), "0002:01:00.0");
+}
+
+static bool mhi_pci_use_health_check(struct pci_dev *pdev)
+{
+	return pdev->is_physfn && !psyche_is_sdx55m(pdev);
+}
+
+static bool psyche_pci_live_cfg_intact(struct pci_dev *pdev)
+{
+	u16 cmd, msi;
+
+	if (pdev->current_state != PCI_D0)
+		return false;
+
+	if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
+	    cmd == U16_MAX || !(cmd & PCI_COMMAND_MEMORY))
+		return false;
+
+	if (pdev->msi_enabled && pdev->msi_cap) {
+		if (pci_read_config_word(pdev, pdev->msi_cap + PCI_MSI_FLAGS, &msi) ||
+		    msi == U16_MAX || !(msi & PCI_MSI_FLAGS_ENABLE))
+			return false;
+	}
+
+	return true;
 }
 
 static int mhi_pci_get_irqs(struct mhi_controller *mhi_cntrl,
@@ -1524,12 +1602,97 @@ static void psyche_sleep_unregister(struct mhi_pci_device *m)
 	if (!m->sleep_registered)
 		return;
 	scoped_guard(mutex, &m->sleep_lock) {
-		m->removing = true;
+		WRITE_ONCE(m->removing, true);
 		psyche_sleep_abort(m);
 	}
 	/* A running POST callback can be waiting on sleep_lock. */
 	unregister_pm_notifier(&m->sleep_nb);
 	m->sleep_registered = false;
+}
+
+static bool psyche_sdx55m_quiesce_dma(struct pci_dev *pdev, struct mhi_controller *mhi_cntrl)
+{
+	u16 cmd;
+
+	if (psyche_pcie2_link_state() == PSYCHE_PCIE_LINK_DOWN ||
+	    MHI_PM_IN_FATAL_STATE(READ_ONCE(mhi_cntrl->pm_state)))
+		return true;
+	if (!psyche_sdx55m_can_probe(pdev, mhi_cntrl))
+		return false;
+
+	/* Verify the endpoint, not just the PCI core's cached master bit. */
+	if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX ||
+	    pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER))
+		return false;
+	pdev->is_busmaster = false;
+	if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX ||
+	    (cmd & PCI_COMMAND_MASTER))
+		return false;
+
+	if (!pci_wait_for_pending_transaction(pdev)) {
+		dev_err(&pdev->dev, "SDX55M DMA drain timed out\n");
+		return false;
+	}
+	return true;
+}
+
+static void psyche_sdx55m_abort_recovery(struct pci_dev *pdev, struct mhi_pci_device *mhi_pdev)
+{
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+
+	if (!psyche_sdx55m_quiesce_dma(pdev, mhi_cntrl)) {
+		set_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status);
+		dev_err(&pdev->dev, "SDX55M link/DMA state unconfirmed; leaving rings mapped\n");
+		return;
+	}
+
+	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+		mhi_power_down(mhi_cntrl, false);
+		mhi_unprepare_after_power_down(mhi_cntrl);
+	}
+}
+
+static bool psyche_sdx55m_reconcile_amss(struct pci_dev *pdev, struct mhi_controller *mhi_cntrl,
+					 enum mhi_state hw_state)
+{
+	bool tried_hw_m3 = false;
+	int err;
+
+	if (hw_state != MHI_STATE_M3 && psyche_mhi_is_operational(mhi_cntrl)) {
+		dev_warn(&pdev->dev,
+			 "SDX55M live D0 intact in AMSS state=%u; skipping destructive MHI re-init\n",
+			 hw_state);
+		pci_set_master(pdev);
+		return true;
+	}
+
+	if (READ_ONCE(mhi_cntrl->pm_state) != MHI_PM_M3)
+		return false;
+
+	/* Without a prepared snapshot, fast resume leaves M3 untouched. */
+	pci_set_master(pdev);
+	err = psyche_mhi_fast_resume(mhi_cntrl);
+	if (err == -EINVAL && READ_ONCE(mhi_cntrl->dev_state) == MHI_STATE_M3_FAST) {
+		dev_err(&pdev->dev, "SDX55M M3_FAST snapshot missing during AMSS recovery\n");
+		return false;
+	}
+	if ((err == -EINVAL || err == -EOPNOTSUPP) && hw_state == MHI_STATE_M3 &&
+	    READ_ONCE(mhi_cntrl->pm_state) == MHI_PM_M3) {
+		tried_hw_m3 = true;
+		err = mhi_pm_resume(mhi_cntrl);
+	}
+	if (err == -EINVAL || err == -EOPNOTSUPP)
+		return false;
+
+	if (!err && psyche_mhi_is_operational(mhi_cntrl)) {
+		dev_warn(&pdev->dev, "SDX55M live D0 AMSS reconciled from %s (state=%u)\n",
+			 tried_hw_m3 ? "M3" : "M3_FAST", hw_state);
+		return true;
+	}
+
+	dev_err(&pdev->dev, "SDX55M live D0 AMSS reconciliation from %s failed: %d pm_state=%#x\n",
+		tried_hw_m3 ? "M3" : "M3_FAST", err ?: -EIO, READ_ONCE(mhi_cntrl->pm_state));
+	return false;
 }
 
 static void mhi_pci_recovery_work(struct work_struct *work)
@@ -1547,12 +1710,107 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 		psyche_sleep_abort(mhi_pdev);
 	}
 
+	if (test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status))
+		return;
+
 	dev_warn(&pdev->dev, "device recovery started\n");
 
 	if (pdev->is_physfn)
 		timer_delete(&mhi_pdev->health_check_timer);
 
 	pm_runtime_forbid(&pdev->dev);
+
+	if (psyche_is_sdx55m(pdev)) {
+		bool live_cfg;
+
+		if (!psyche_sdx55m_wait_hw_accessible(pdev, mhi_cntrl, 20)) {
+			dev_err(&pdev->dev,
+				"SDX55M PCIe link unavailable during recovery; skipping SBR reset\n");
+			psyche_sdx55m_abort_recovery(pdev, mhi_pdev);
+			return;
+		}
+
+		live_cfg = psyche_pci_live_cfg_intact(pdev);
+		if (live_cfg && mhi_cntrl->regs) {
+			enum mhi_state hw_state = mhi_get_mhi_state(mhi_cntrl);
+			enum mhi_ee_type hw_ee = mhi_cntrl->bhi ?
+						 mhi_get_exec_env(mhi_cntrl) :
+						 MHI_EE_MAX;
+
+			if (test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
+			    hw_ee == MHI_EE_AMSS &&
+			    (hw_state == MHI_STATE_M0 || hw_state == MHI_STATE_M1 ||
+			     hw_state == MHI_STATE_M2 || hw_state == MHI_STATE_M3) &&
+			    psyche_sdx55m_reconcile_amss(pdev, mhi_cntrl, hw_state))
+				return;
+
+			if (hw_state != MHI_STATE_SYS_ERR &&
+			    hw_state != MHI_STATE_RESET &&
+			    hw_state != MHI_STATE_READY) {
+				dev_err(&pdev->dev,
+					"SDX55M recovery stopped: ee=%u state=%u not resettable without SBR\n",
+					hw_ee, hw_state);
+				psyche_sdx55m_abort_recovery(pdev, mhi_pdev);
+				return;
+			}
+		}
+
+		if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+			mhi_power_down(mhi_cntrl, false);
+			mhi_unprepare_after_power_down(mhi_cntrl);
+		}
+
+		if (!live_cfg) {
+			enum mhi_state hw_state;
+
+			pci_set_power_state(pdev, PCI_D0);
+			pci_load_saved_state(pdev, mhi_pdev->pci_state);
+			pci_restore_state(pdev);
+			if (!psyche_sdx55m_hw_accessible(pdev, mhi_cntrl)) {
+				dev_err(&pdev->dev,
+					"SDX55M link lost after config restore; skipping SBR reset\n");
+				return;
+			}
+			hw_state = mhi_cntrl->regs ?
+				   mhi_get_mhi_state(mhi_cntrl) : MHI_STATE_MAX;
+			if (hw_state != MHI_STATE_SYS_ERR &&
+			    hw_state != MHI_STATE_RESET &&
+			    hw_state != MHI_STATE_READY) {
+				dev_err(&pdev->dev,
+					"SDX55M post-restore state=%u not resettable; skipping SBR\n",
+					hw_state);
+				return;
+			}
+		} else {
+			pci_set_master(pdev);
+			if (!psyche_sdx55m_hw_accessible(pdev, mhi_cntrl)) {
+				dev_err(&pdev->dev,
+					"SDX55M link lost before MHI re-init; skipping SBR reset\n");
+				return;
+			}
+		}
+
+		err = mhi_prepare_for_power_up(mhi_cntrl);
+		if (err) {
+			dev_err(&pdev->dev,
+				"SDX55M recovery prepare failed: %d (skipping SBR)\n",
+				err);
+			return;
+		}
+
+		err = mhi_sync_power_up(mhi_cntrl);
+		if (err) {
+			dev_err(&pdev->dev,
+				"SDX55M recovery power-up failed: %d (skipping SBR)\n",
+				err);
+			mhi_unprepare_after_power_down(mhi_cntrl);
+			return;
+		}
+
+		dev_info(&pdev->dev, "SDX55M recovery completed\n");
+		set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+		return;
+	}
 
 	/* Clean up MHI state */
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
@@ -1579,7 +1837,7 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 
 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
 
-	if (pdev->is_physfn)
+	if (mhi_pci_use_health_check(pdev))
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
 	return;
@@ -1597,6 +1855,9 @@ static void health_check(struct timer_list *t)
 	struct mhi_pci_device *mhi_pdev = timer_container_of(mhi_pdev, t,
 							     health_check_timer);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+
+	if (psyche_is_sdx55m(to_pci_dev(mhi_cntrl->cntrl_dev)))
+		return;
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 			test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
@@ -1654,6 +1915,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	struct mhi_controller *mhi_cntrl;
 	unsigned int dma_data_width;
 	int err;
+
+	if (psyche_is_modem_pci(pdev) && pci_dev_is_disconnected(pdev))
+		return -ENODEV;
 
 	if (info == &mhi_foxconn_sdx55_info &&
 	    of_machine_is_compatible("xiaomi,psyche"))
@@ -1810,7 +2074,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
 
 	/* start health check */
-	if (pdev->is_physfn)
+	if (mhi_pci_use_health_check(pdev))
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
 	/* Allow runtime suspend only if both PME from D3Hot and M3 are supported */
@@ -1839,13 +2103,17 @@ err_unregister:
 	return err;
 }
 
-static void mhi_pci_remove(struct pci_dev *pdev)
+static bool mhi_pci_teardown(struct pci_dev *pdev, bool shutdown)
 {
 	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	bool modem = psyche_is_modem_pci(pdev);
+	bool retain_dma = false;
+	bool hw_ok;
 
 	psyche_sleep_unregister(mhi_pdev);
-	pci_disable_sriov(pdev);
+	if (!modem)
+		pci_disable_sriov(pdev);
 
 	if (pdev->is_physfn) {
 		/* A running recovery worker can rearm this before it exits. */
@@ -1854,21 +2122,56 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 		else
 			timer_delete_sync(&mhi_pdev->health_check_timer);
 	}
-	cancel_work_sync(&mhi_pdev->recovery_work);
+	/* A terminal callback may still be running until MHI stops polling. */
+	disable_work_sync(&mhi_pdev->recovery_work);
+
+	/* Recovery may have been cancelled before it could flag unsafe DMA. */
+	hw_ok = !modem || (test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
+			   !test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status) &&
+			   psyche_sdx55m_wait_hw_accessible(pdev, mhi_cntrl, 20));
+	if (modem && !hw_ok &&
+	    (test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status) ||
+	     test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))) {
+		if (psyche_sdx55m_quiesce_dma(pdev, mhi_cntrl)) {
+			clear_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status);
+		} else {
+			set_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status);
+			dev_err(&pdev->dev, "SDX55M DMA unconfirmed; retaining mappings\n");
+			/* Shutdown retains devres and the registered controller. */
+			if (shutdown)
+				return false;
+
+			/*
+			 * Remove cannot leave callbacks into devm memory. Block config
+			 * access and force RC isolation during MHI power down
+			 * before channel destruction can release client buffers.
+			 */
+			pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+			xchg(&pdev->error_state, pci_channel_io_perm_failure);
+			retain_dma = true;
+		}
+	}
+	if (modem && hw_ok)
+		pci_disable_sriov(pdev);
 
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
-		mhi_power_down(mhi_cntrl, true);
-		mhi_unprepare_after_power_down(mhi_cntrl);
+		mhi_power_down(mhi_cntrl, hw_ok);
+		if (!retain_dma)
+			mhi_unprepare_after_power_down(mhi_cntrl);
 	}
 
 	/* balancing probe put_noidle */
 	if (pci_pme_capable(pdev, PCI_D3hot) && !psyche_is_sdx55m(pdev))
 		pm_runtime_get_noresume(&pdev->dev);
 
-	if (mhi_pdev->reset_on_remove)
+	if (hw_ok && mhi_pdev->reset_on_remove &&
+	    (!modem || psyche_sdx55m_hw_accessible(pdev, mhi_cntrl)))
 		mhi_soc_reset(mhi_cntrl);
 
 	mhi_unregister_controller(mhi_cntrl);
+	if (retain_dma)
+		return false;
+
 	if (psyche_is_sdx55m(pdev) && psyche_msi_sink_page) {
 		struct iommu_domain *dom = iommu_get_domain_for_dev(&pdev->dev);
 		if (dom)
@@ -1876,12 +2179,21 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 		__free_page(psyche_msi_sink_page);
 		psyche_msi_sink_page = NULL;
 	}
+	return hw_ok;
+}
+
+static void mhi_pci_remove(struct pci_dev *pdev)
+{
+	mhi_pci_teardown(pdev, false);
 }
 
 static void mhi_pci_shutdown(struct pci_dev *pdev)
 {
-	mhi_pci_remove(pdev);
-	pci_set_power_state(pdev, PCI_D3hot);
+	if (mhi_pci_teardown(pdev, true) &&
+	    (!psyche_is_modem_pci(pdev) ||
+	     (pdev->current_state != PCI_D3cold && !pci_channel_offline(pdev) &&
+	      psyche_pcie2_link_state() == PSYCHE_PCIE_LINK_UP)))
+		pci_set_power_state(pdev, PCI_D3hot);
 }
 
 static void mhi_pci_reset_prepare(struct pci_dev *pdev)
@@ -1894,6 +2206,9 @@ static void mhi_pci_reset_prepare(struct pci_dev *pdev)
 		psyche_sleep_abort(mhi_pdev);
 	}
 
+	if (test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status))
+		return;
+
 	dev_info(&pdev->dev, "reset\n");
 
 	if (pdev->is_physfn)
@@ -1904,6 +2219,9 @@ static void mhi_pci_reset_prepare(struct pci_dev *pdev)
 		mhi_power_down(mhi_cntrl, false);
 		mhi_unprepare_after_power_down(mhi_cntrl);
 	}
+
+	if (psyche_is_modem_pci(pdev) && !psyche_sdx55m_hw_accessible(pdev, mhi_cntrl))
+		return;
 
 	/* cause internal device reset */
 	mhi_soc_reset(mhi_cntrl);
@@ -1918,12 +2236,17 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	int err;
 
+	if (test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status) ||
+	    (psyche_is_modem_pci(pdev) && !psyche_sdx55m_can_probe(pdev, mhi_cntrl)))
+		return;
+
 	/* Restore initial known working PCI state */
 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
 	pci_restore_state(pdev);
 
-	/* Is device status available ? */
-	if (!mhi_pci_is_alive(mhi_cntrl)) {
+	/* Is device status available? */
+	if ((psyche_is_modem_pci(pdev) && !psyche_sdx55m_can_probe(pdev, mhi_cntrl)) ||
+	    !mhi_pci_is_alive(mhi_cntrl)) {
 		dev_err(&pdev->dev, "reset failed\n");
 		return;
 	}
@@ -1942,7 +2265,7 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
 	}
 
 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
-	if (pdev->is_physfn)
+	if (mhi_pci_use_health_check(pdev))
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 }
 
@@ -1959,7 +2282,8 @@ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
 
 	dev_err(&pdev->dev, "PCI error detected, state = %u\n", state);
 
-	if (state == pci_channel_io_perm_failure)
+	if (state == pci_channel_io_perm_failure ||
+	    test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status))
 		return PCI_ERS_RESULT_DISCONNECT;
 
 	/* Clean up MHI state */
@@ -2012,9 +2336,23 @@ static int mhi_pci_suspend_hw(struct device *dev, bool keep_d0, bool use_fast)
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	int err;
 
+	if (test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status)) {
+		if (keep_d0 && psyche_is_modem_pci(pdev))
+			goto retain_d0;
+		return 0;
+	}
+
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
-			mhi_cntrl->ee != MHI_EE_AMSS)
-		goto pci_suspend; /* Nothing to do at MHI level */
+	    READ_ONCE(mhi_cntrl->ee) != MHI_EE_AMSS) {
+		if (!keep_d0 || !psyche_is_modem_pci(pdev))
+			goto pci_suspend;
+		if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
+			goto retain_d0;
+
+		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+		mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
+		return -EBUSY;
+	}
 
 	/* Transition to M3_FAST (Psyche s2idle) or ordinary hardware M3 */
 	if (use_fast) {
@@ -2030,27 +2368,24 @@ static int mhi_pci_suspend_hw(struct device *dev, bool keep_d0, bool use_fast)
 		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
 		mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
 		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
-		if (keep_d0 && pdev->is_physfn)
+		if (keep_d0 && mhi_pci_use_health_check(pdev))
 			mod_timer(&mhi_pdev->health_check_timer,
 				  jiffies + HEALTH_CHECK_PERIOD);
 		return -EBUSY;
 	}
 
 	/*
-	 * M3/M3_FAST keeps the link retained. Save here so PCI noirq keeps the
-	 * endpoint and its upstream bridge in D0 without dropping the enable
-	 * reference.
+	 * M3/M3_FAST keeps the link retained in D0. Defer pci_save_state() to
+	 * pci_pm_suspend_noirq() and mark skip_bus_pm so a suspend() abort
+	 * never runs pci_restore_state() -> pci_msi_set_enable(0) on live D0.
 	 */
-	if (keep_d0) {
-		set_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
-		err = pci_save_state(pdev);
-		if (err) {
-			/* The PM core won't resume a failed suspend callback. */
-			pci_load_saved_state(pdev, NULL);
-			mhi_pci_runtime_resume(dev);
-		}
-		return err;
-	}
+	if (!keep_d0)
+		goto pci_suspend;
+
+retain_d0:
+	set_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
+	pdev->skip_bus_pm = true;
+	return 0;
 
 pci_suspend:
 	pci_disable_device(pdev);
@@ -2086,6 +2421,7 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	enum psyche_sleep_mode sleep_mode;
+	bool modem;
 	int err;
 
 	if (!test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
@@ -2093,6 +2429,28 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 
 	sleep_mode = mhi_pdev->sleep_mode;
 	mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
+
+	modem = psyche_is_modem_pci(pdev);
+	if (test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status) ||
+	    (modem && (READ_ONCE(mhi_pdev->removing) ||
+		       !test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
+		       system_state > SYSTEM_RUNNING))) {
+		clear_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
+		return 0;
+	}
+
+	if (modem && !psyche_sdx55m_wait_hw_accessible(pdev, mhi_cntrl, 20)) {
+		int alive = -1;
+
+		if (psyche_sdx55m_can_probe(pdev, mhi_cntrl))
+			alive = mhi_pci_is_alive(mhi_cntrl);
+		dev_err(&pdev->dev,
+			"SDX55M resume inaccessible: link_state=%u pm_state=%#x pci_state=%d offline=%d alive=%d\n",
+			psyche_pcie2_link_state(), READ_ONCE(mhi_cntrl->pm_state),
+			pdev->current_state, pci_channel_offline(pdev), alive);
+		clear_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
+		goto err_recovery;
+	}
 
 	if (test_and_clear_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status)) {
 		/* PCI core handles any required configuration restore. */
@@ -2121,7 +2479,7 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	}
 
 	/* Resume health check */
-	if (pdev->is_physfn)
+	if (mhi_pci_use_health_check(pdev))
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
 	/* It can be a remote wakeup (no mhi runtime_get), update access time */
@@ -2228,7 +2586,9 @@ static int __maybe_unused mhi_pci_resume(struct device *dev)
 	    test_bit(MHI_PCI_DEV_SUSPENDED, &m->status) &&
 	    test_bit(MHI_PCI_DEV_KEEP_D0, &m->status) &&
 	    test_bit(MHI_PCI_DEV_STARTED, &m->status) &&
-	    m->mhi_cntrl.ee == MHI_EE_AMSS) {
+	    !test_bit(MHI_PCI_DEV_DMA_UNSAFE, &m->status) &&
+	    m->mhi_cntrl.ee == MHI_EE_AMSS &&
+	    (!psyche_is_modem_pci(pdev) || psyche_sdx55m_hw_accessible(pdev, &m->mhi_cntrl))) {
 		pci_set_master(pdev);
 		m->defer_m0_pending = true;
 		return 0;
@@ -2250,6 +2610,8 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
 	 * context.
 	 */
 	flush_work(&mhi_pdev->recovery_work);
+	if (test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status))
+		return -EBUSY;
 	mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
@@ -2291,7 +2653,21 @@ static struct pci_driver mhi_pci_driver = {
 	.driver.pm	= &mhi_pci_pm_ops,
 	.sriov_configure = pci_sriov_configure_simple,
 };
-module_pci_driver(mhi_pci_driver);
+
+static void __exit mhi_pci_unregister(struct pci_driver *driver)
+{
+	pci_unregister_driver(driver);
+	/* These buses and their sysfs callbacks live in the PCI module. */
+	if (psyche_subsys_registered) {
+		device_unregister(&psyche_subsys0_dev);
+		bus_unregister(&psyche_msm_subsys_bus);
+	}
+	if (psyche_esoc_registered) {
+		device_unregister(&psyche_esoc0_dev);
+		bus_unregister(&psyche_esoc_bus);
+	}
+}
+module_driver(mhi_pci_driver, pci_register_driver, mhi_pci_unregister);
 
 MODULE_AUTHOR("Loic Poulain <loic.poulain@linaro.org>");
 MODULE_DESCRIPTION("Modem Host Interface (MHI) PCI controller driver");

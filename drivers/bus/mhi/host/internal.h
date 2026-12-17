@@ -11,6 +11,14 @@
 
 extern const struct bus_type mhi_bus_type;
 
+/* The core provides the entry point even when SAT is modular. */
+#if IS_ENABLED(CONFIG_MHI_BUS_SAT)
+extern struct atomic_notifier_head mhi_sat_fatal_chain;
+void mhi_sat_fatal(struct mhi_controller *cntrl);
+#else
+#include "mhi_sat.h"
+#endif
+
 /* Host request register */
 #define MHI_SOC_RESET_REQ_OFFSET			0xb0
 #define MHI_SOC_RESET_REQ				BIT(0)
@@ -409,6 +417,10 @@ void mhi_uevent_notify(struct mhi_controller *mhi_cntrl, enum mhi_ee_type ee);
 
 /* ISR handlers */
 irqreturn_t mhi_irq_handler(int irq_number, void *dev);
+
+#define PSYCHE_LINK_DOWN_MIN_NS		(30 * NSEC_PER_MSEC)
+#define PSYCHE_LINK_RECHECK_MS		40
+
 void psyche_mhi_er_poll_start(struct mhi_controller *mhi_cntrl);
 void psyche_mhi_er_poll_stop(struct mhi_controller *mhi_cntrl);
 void psyche_mhi_er_poll_pause(struct mhi_controller *mhi_cntrl);
@@ -442,17 +454,16 @@ static inline bool psyche_runtime_fatal_active(struct mhi_controller *c)
 }
 #endif
 
-void psyche_mhi_fast_begin(struct mhi_controller *mhi_cntrl);
-void psyche_mhi_fast_commit(struct mhi_controller *mhi_cntrl,
-			    enum mhi_pm_state saved_pm,
-			    enum mhi_state saved_dev,
-			    bool saved_wake_set);
+int psyche_mhi_fast_commit(struct mhi_controller *mhi_cntrl,
+			   enum mhi_pm_state saved_pm,
+			   enum mhi_state saved_dev,
+			   bool saved_wake_set);
 void psyche_mhi_fast_reset_locked(struct mhi_controller *mhi_cntrl);
 void psyche_mhi_fast_reset(struct mhi_controller *mhi_cntrl);
 bool psyche_mhi_fast_is_prepared(struct mhi_controller *mhi_cntrl);
-bool psyche_mhi_fast_tx_blocked(struct mhi_controller *mhi_cntrl);
+bool psyche_mhi_fast_tx_try_block(struct mhi_controller *mhi_cntrl);
+bool psyche_mhi_fast_try_wake(struct mhi_controller *mhi_cntrl, bool events);
 bool psyche_mhi_fast_wake_pending(struct mhi_controller *mhi_cntrl);
-void psyche_mhi_fast_mark_wake(struct mhi_controller *mhi_cntrl, bool events);
 bool psyche_mhi_fast_snapshot(struct mhi_controller *mhi_cntrl,
 			      enum mhi_pm_state *saved_pm,
 			      enum mhi_state *saved_dev);
@@ -463,6 +474,8 @@ void psyche_mhi_hard_wake(struct mhi_controller *mhi_cntrl);
 
 void psyche_mhi_sfr_free(struct mhi_controller *cntrl);
 bool psyche_is_modem(struct mhi_controller *cntrl);
+bool psyche_is_wifi(struct mhi_controller *cntrl);
+bool psyche_mhi_fast_supported(struct mhi_controller *cntrl);
 void psyche_mhi_sfr_init(struct mhi_controller *mhi_cntrl);
 irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *dev);
 irqreturn_t mhi_intvec_handler(int irq_number, void *dev);

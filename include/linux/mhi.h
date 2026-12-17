@@ -700,6 +700,12 @@ int psyche_mhi_fast_suspend(struct mhi_controller *mhi_cntrl);
 int psyche_mhi_fast_resume(struct mhi_controller *mhi_cntrl);
 
 /**
+ * psyche_mhi_is_operational - Check whether host MHI is active in AMSS M0/M2
+ * @mhi_cntrl: MHI controller
+ */
+bool psyche_mhi_is_operational(struct mhi_controller *mhi_cntrl);
+
+/**
  * mhi_download_rddm_image - Download ramdump image from device for
  *                           debugging purpose.
  * @mhi_cntrl: MHI controller

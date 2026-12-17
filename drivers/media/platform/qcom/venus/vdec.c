@@ -655,33 +655,13 @@ static int vdec_pm_put(struct venus_inst *inst, bool autosuspend)
 
 	mutex_lock(&core->pm_lock);
 
-	if (autosuspend)
+	if (autosuspend) {
+		pm_runtime_mark_last_busy(dev);
 		ret = pm_runtime_put_autosuspend(dev);
-	else
+	} else {
 		ret = pm_runtime_put_sync(dev);
-
-	mutex_unlock(&core->pm_lock);
-
-	return ret < 0 ? ret : 0;
-}
-
-static int vdec_pm_get_put(struct venus_inst *inst)
-{
-	struct venus_core *core = inst->core;
-	struct device *dev = core->dev_dec;
-	int ret = 0;
-
-	mutex_lock(&core->pm_lock);
-
-	if (pm_runtime_suspended(dev)) {
-		ret = pm_runtime_resume_and_get(dev);
-		if (ret < 0)
-			goto error;
-
-		ret = pm_runtime_put_autosuspend(dev);
 	}
 
-error:
 	mutex_unlock(&core->pm_lock);
 
 	return ret < 0 ? ret : 0;
@@ -1196,39 +1176,31 @@ done:
 static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
-	int ret;
+	int pm_ret, ret;
 
+	pm_ret = vdec_pm_get(inst);
 	mutex_lock(&inst->lock);
+	ret = pm_ret;
+	if (ret)
+		goto done;
 
 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		ret = vdec_start_capture(inst);
 	} else {
-		ret = vdec_pm_get(inst);
-		if (ret)
-			goto error;
-
 		ret = venus_pm_acquire_core(inst);
-		if (ret)
-			goto put_power;
-
-		ret = vdec_pm_put(inst, true);
-		if (ret)
-			goto error;
-
-		ret = vdec_start_output(inst);
+		if (!ret)
+			ret = vdec_start_output(inst);
 	}
 
+done:
 	if (ret)
-		goto error;
-
+		venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_QUEUED);
 	mutex_unlock(&inst->lock);
-	return 0;
 
-put_power:
-	vdec_pm_put(inst, false);
-error:
-	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_QUEUED);
-	mutex_unlock(&inst->lock);
+	/* Once started, the firmware owns the queued buffers. */
+	if (!pm_ret)
+		vdec_pm_put(inst, true);
+
 	return ret;
 }
 
@@ -1293,20 +1265,21 @@ static int vdec_stop_output(struct venus_inst *inst)
 static void vdec_stop_streaming(struct vb2_queue *q)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
-	int ret = -EINVAL;
+	int pm_ret, ret;
 
-	vdec_pm_get_put(inst);
-
+	pm_ret = vdec_pm_get(inst);
 	mutex_lock(&inst->lock);
 
-	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (pm_ret)
+		ret = pm_ret;
+	else if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		ret = vdec_stop_capture(inst);
 	else
 		ret = vdec_stop_output(inst);
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 
-	inst->session_error = 0;
+	inst->session_error = !!pm_ret;
 
 	if (ret)
 		goto unlock;
@@ -1318,6 +1291,8 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 
 unlock:
 	mutex_unlock(&inst->lock);
+	if (!pm_ret)
+		vdec_pm_put(inst, true);
 }
 
 static void vdec_session_release(struct venus_inst *inst)
@@ -1387,8 +1362,13 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
+	int ret;
 
-	vdec_pm_get_put(inst);
+	ret = vdec_pm_get(inst);
+	if (ret) {
+		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+		return;
+	}
 
 	mutex_lock(&inst->lock);
 
@@ -1401,12 +1381,12 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
 		v4l2_event_queue_fh(&inst->fh, &eos);
 		inst->next_buf_last = false;
-		mutex_unlock(&inst->lock);
-		return;
+	} else {
+		venus_helper_vb2_buf_queue(vb);
 	}
 
-	venus_helper_vb2_buf_queue(vb);
 	mutex_unlock(&inst->lock);
+	vdec_pm_put(inst, true);
 }
 
 static const struct vb2_ops vdec_vb2_ops = {
@@ -1479,7 +1459,8 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME) {
 		state = VB2_BUF_STATE_ERROR;
 		vb2_set_plane_payload(vb, 0, 0);
-		vb->timestamp = 0;
+		if (hfi_flags & HFI_BUFFERFLAG_TIMESTAMPINVALID)
+			vb->timestamp = 0;
 	}
 
 	v4l2_m2m_buf_done(vbuf, state);
@@ -1682,6 +1663,7 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->drv_priv = inst;
 	dst_vq->buf_struct_size = sizeof(struct venus_buffer);
 	dst_vq->allow_zero_bytesused = 1;
+	dst_vq->allow_cache_hints = 1;
 	dst_vq->min_queued_buffers = 0;
 	dst_vq->dev = inst->core->dev;
 	dst_vq->lock = &inst->ctx_q_lock;

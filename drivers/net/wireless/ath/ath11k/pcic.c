@@ -6,6 +6,8 @@
  */
 
 #include <linux/export.h>
+#include <linux/irq.h>
+#include <linux/of.h>
 #include "core.h"
 #include "pcic.h"
 #include "debug.h"
@@ -344,6 +346,11 @@ void ath11k_pcic_free_irq(struct ath11k_base *ab)
 		free_irq(ab->irq_num[irq_idx], &ab->ce.ce_pipe[i]);
 	}
 
+	if (ab->wake_irq > 0) {
+		free_irq(ab->wake_irq, ab);
+		ab->wake_irq = 0;
+	}
+
 	ath11k_pcic_free_ext_irq(ab);
 }
 EXPORT_SYMBOL(ath11k_pcic_free_irq);
@@ -380,7 +387,8 @@ static void ath11k_pcic_ce_irqs_disable(struct ath11k_base *ab)
 {
 	int i;
 
-	clear_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
+	if (!test_and_clear_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
+		return;
 
 	for (i = 0; i < ab->hw_params.ce_count; i++) {
 		if (ath11k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
@@ -419,6 +427,20 @@ static irqreturn_t ath11k_pcic_ce_interrupt_handler(int irq, void *arg)
 	struct ath11k_base *ab = ce_pipe->ab;
 	int irq_idx = ATH11K_PCI_IRQ_CE0_OFFSET + ce_pipe->pipe_num;
 
+	if (test_bit(ATH11K_FLAG_WOW_SUSPENDED, &ab->dev_flags)) {
+		if (ce_pipe->pipe_num == ATH11K_PCI_CE_WAKE_IRQ) {
+			if (!test_and_set_bit(ATH11K_FLAG_WOW_WAKE_SEEN,
+					      &ab->dev_flags) &&
+			    test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS,
+				     &ab->dev_flags))
+				disable_irq_nosync(ab->irq_num[irq_idx]);
+			pm_wakeup_dev_event(ab->dev, 0, true);
+			if (!device_may_wakeup(ab->dev))
+				pm_system_wakeup();
+		}
+		return IRQ_HANDLED;
+	}
+
 	if (!test_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
 		return IRQ_HANDLED;
 
@@ -451,7 +473,8 @@ static void __ath11k_pcic_ext_irq_disable(struct ath11k_base *ab)
 {
 	int i;
 
-	clear_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags);
+	if (!test_and_clear_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
+		return;
 
 	for (i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
 		struct ath11k_ext_irq_grp *irq_grp = &ab->ext_irq_grp[i];
@@ -485,6 +508,9 @@ void ath11k_pcic_ext_irq_enable(struct ath11k_base *ab)
 {
 	int i;
 
+	if (test_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
+		return;
+
 	for (i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
 		struct ath11k_ext_irq_grp *irq_grp = &ab->ext_irq_grp[i];
 
@@ -492,10 +518,15 @@ void ath11k_pcic_ext_irq_enable(struct ath11k_base *ab)
 			napi_enable(&irq_grp->napi);
 			irq_grp->napi_enabled = true;
 		}
-		ath11k_pcic_ext_grp_enable(irq_grp);
 	}
 
-	set_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags);
+	/* Ensure all NAPI instances are enabled before publishing EXT_IRQ_ENABLED. */
+	smp_wmb();
+	if (test_and_set_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
+		return;
+
+	for (i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++)
+		ath11k_pcic_ext_grp_enable(&ab->ext_irq_grp[i]);
 }
 EXPORT_SYMBOL(ath11k_pcic_ext_irq_enable);
 
@@ -659,6 +690,22 @@ fail_allocate:
 	return ret;
 }
 
+static irqreturn_t ath11k_pcic_wake_interrupt_handler(int irq, void *arg)
+{
+	struct ath11k_base *ab = arg;
+
+	if (test_bit(ATH11K_FLAG_WOW_SUSPENDED, &ab->dev_flags)) {
+		if (!test_and_set_bit(ATH11K_FLAG_WOW_MSI_WAKE_SEEN,
+				      &ab->dev_flags))
+			disable_irq_nosync(irq);
+		pm_wakeup_dev_event(ab->dev, 0, true);
+		if (!device_may_wakeup(ab->dev))
+			pm_system_wakeup();
+	}
+
+	return IRQ_HANDLED;
+}
+
 int ath11k_pcic_config_irq(struct ath11k_base *ab)
 {
 	struct ath11k_ce_pipe *ce_pipe;
@@ -705,12 +752,38 @@ int ath11k_pcic_config_irq(struct ath11k_base *ab)
 		ab->irq_num[irq_idx] = irq;
 		msi_data_idx++;
 
+		if (i != ATH11K_PCI_CE_WAKE_IRQ &&
+		    test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags) &&
+		    ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
+		    of_machine_is_compatible("xiaomi,psyche"))
+			irq_set_status_flags(irq, IRQ_DISABLE_UNLAZY);
+
 		ath11k_pcic_ce_irq_disable(ab, i);
 	}
 
 	ret = ath11k_pcic_ext_irq_config(ab);
 	if (ret)
 		return ret;
+
+	if (test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags) &&
+	    ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
+	    of_machine_is_compatible("xiaomi,psyche") &&
+	    !ath11k_pcic_get_user_msi_assignment(ab, "WAKE", &msi_data_count,
+						 &msi_data_start,
+						 &msi_irq_start)) {
+		irq = ath11k_pcic_get_msi_irq(ab, msi_irq_start);
+		if (irq > 0) {
+			ret = request_irq(irq,
+					  ath11k_pcic_wake_interrupt_handler,
+					  IRQF_NO_AUTOEN, "wlan_wake_irq", ab);
+			if (ret)
+				ath11k_warn(ab,
+					    "failed to request wake irq %d: %d\n",
+					    irq, ret);
+			else
+				ab->wake_irq = irq;
+		}
+	}
 
 	return 0;
 }
@@ -720,7 +793,8 @@ void ath11k_pcic_ce_irqs_enable(struct ath11k_base *ab)
 {
 	int i;
 
-	set_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
+	if (test_and_set_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
+		return;
 
 	for (i = 0; i < ab->hw_params.ce_count; i++) {
 		if (ath11k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
@@ -863,3 +937,75 @@ void ath11k_pci_disable_ce_irqs_except_wake_irq(struct ath11k_base *ab)
 	}
 }
 EXPORT_SYMBOL(ath11k_pci_disable_ce_irqs_except_wake_irq);
+
+void ath11k_pcic_wake_irq_drain(struct ath11k_base *ab)
+{
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags) ||
+	    ab->wake_irq <= 0 ||
+	    test_bit(ATH11K_FLAG_WOW_WAKE_ARMED, &ab->dev_flags))
+		return;
+
+	/*
+	 * Must be called before WoW enable while WOW_SUSPENDED is clear so any
+	 * stale lazy-disabled wake MSI is discarded without swallowing a real
+	 * early WoW wake.
+	 */
+	enable_irq(ab->wake_irq);
+	disable_irq(ab->wake_irq);
+}
+
+void ath11k_pcic_ce_wake_irq_arm(struct ath11k_base *ab)
+{
+	if (test_and_set_bit(ATH11K_FLAG_WOW_WAKE_ARMED, &ab->dev_flags))
+		return;
+
+	clear_bit(ATH11K_FLAG_WOW_WAKE_SEEN, &ab->dev_flags);
+	clear_bit(ATH11K_FLAG_WOW_MSI_WAKE_SEEN, &ab->dev_flags);
+	set_bit(ATH11K_FLAG_WOW_SUSPENDED, &ab->dev_flags);
+	/* Ensure WOW_SUSPENDED is visible before enabling wake IRQs. */
+	smp_mb__after_atomic();
+	if (test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags)) {
+		enable_irq(ab->irq_num[ATH11K_PCI_IRQ_CE0_OFFSET +
+				       ATH11K_PCI_CE_WAKE_IRQ]);
+		if (ab->wake_irq > 0)
+			enable_irq(ab->wake_irq);
+	}
+}
+
+bool ath11k_pcic_ce_wake_irq_disarm(struct ath11k_base *ab)
+{
+	int irq;
+	bool wake_seen = false;
+
+	if (!test_and_clear_bit(ATH11K_FLAG_WOW_WAKE_ARMED, &ab->dev_flags))
+		return false;
+
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags)) {
+		clear_bit(ATH11K_FLAG_WOW_SUSPENDED, &ab->dev_flags);
+		return test_and_clear_bit(ATH11K_FLAG_WOW_WAKE_SEEN, &ab->dev_flags);
+	}
+
+	/*
+	 * Only the single winner of test_and_clear_bit(WOW_WAKE_ARMED) runs
+	 * here. Disable and synchronize both wake IRQs while WOW_SUSPENDED is
+	 * still set so no wake ISR can run concurrently, then rebalance depth
+	 * to 1 for each IRQ whose ISR already called disable_irq_nosync().
+	 */
+	if (ab->wake_irq > 0) {
+		disable_irq(ab->wake_irq);
+		if (test_and_clear_bit(ATH11K_FLAG_WOW_MSI_WAKE_SEEN,
+				       &ab->dev_flags)) {
+			enable_irq(ab->wake_irq);
+			wake_seen = true;
+		}
+	}
+
+	irq = ab->irq_num[ATH11K_PCI_IRQ_CE0_OFFSET + ATH11K_PCI_CE_WAKE_IRQ];
+	disable_irq(irq);
+	if (test_and_clear_bit(ATH11K_FLAG_WOW_WAKE_SEEN, &ab->dev_flags)) {
+		enable_irq(irq);
+		wake_seen = true;
+	}
+	clear_bit(ATH11K_FLAG_WOW_SUSPENDED, &ab->dev_flags);
+	return wake_seen;
+}

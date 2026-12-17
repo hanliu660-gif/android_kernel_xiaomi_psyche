@@ -472,6 +472,32 @@ static int dpu_kms_check_mode_changed(struct msm_kms *kms, struct drm_atomic_sta
 	return 0;
 }
 
+static int dpu_kms_switch_fps(struct drm_encoder *encoder, struct drm_crtc_state *state,
+			      u32 fps)
+{
+	struct drm_display_mode hwmode = state->adjusted_mode;
+	struct drm_crtc *crtc = state->crtc;
+	unsigned long flags;
+	int ret;
+
+	if (!hwmode.crtc_clock)
+		drm_mode_set_crtcinfo(&hwmode, 0);
+
+	ret = dpu_encoder_seamless_mode_set(encoder, &hwmode);
+	if (ret) {
+		DPU_ERROR("skipping seamless switch to %u Hz: %d\n", fps, ret);
+		return ret;
+	}
+
+	spin_lock_irqsave(&crtc->dev->vblank_time_lock, flags);
+	crtc->mode = state->mode;
+	crtc->hwmode = hwmode;
+	drm_calc_timestamping_constants(crtc, &hwmode);
+	spin_unlock_irqrestore(&crtc->dev->vblank_time_lock, flags);
+
+	return 0;
+}
+
 static void dpu_kms_prepare_commit(struct msm_kms *kms,
 				   struct drm_atomic_state *state)
 {
@@ -490,13 +516,29 @@ static void dpu_kms_prepare_commit(struct msm_kms *kms,
 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
 				      new_crtc_state, i) {
 		struct drm_encoder *encoder;
+		u32 fps = psyche_dpu_crtc_get_seamless_fps(crtc, new_crtc_state);
+
+		if (drm_atomic_crtc_needs_modeset(new_crtc_state)) {
+			/* Full modesets establish a new baseline for seamless retries. */
+			guard(spinlock_irqsave)(&crtc->dev->vblank_time_lock);
+			crtc->hwmode = new_crtc_state->adjusted_mode;
+			fps = 0;
+		} else if (fps &&
+			   drm_mode_vrefresh(&old_crtc_state->mode) == fps &&
+			   drm_mode_vrefresh(&crtc->hwmode) == fps) {
+			/* Pipelined commit saw stale hwmode before prior switch finished. */
+			fps = 0;
+		}
 
 		if (!old_crtc_state->active)
 			continue;
 
-		drm_for_each_encoder_mask(encoder, state->dev,
-					  old_crtc_state->encoder_mask)
+		drm_for_each_encoder_mask(encoder, state->dev, old_crtc_state->encoder_mask) {
+			if (fps && dpu_kms_switch_fps(encoder, new_crtc_state, fps) != -EOPNOTSUPP)
+				continue;
+
 			dpu_encoder_wait_for_tx_complete(encoder);
+		}
 
 		if (crtc->enabled)
 			dpu_core_perf_crtc_update(crtc, 0);

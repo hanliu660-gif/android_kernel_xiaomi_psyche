@@ -469,6 +469,18 @@ int ath11k_mhi_suspend(struct ath11k_pci *ab_pci)
 	struct ath11k_base *ab = ab_pci->ab;
 	int ret;
 
+	if (of_machine_is_compatible("xiaomi,psyche") &&
+	    ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
+	    test_bit(ATH11K_FLAG_WOW_SUSPENDED, &ab->dev_flags)) {
+		ret = psyche_mhi_fast_suspend(ab_pci->mhi_ctrl);
+		if (ret) {
+			if (ret != -EBUSY)
+				ath11k_warn(ab, "failed to fast-suspend mhi: %d", ret);
+			return ret;
+		}
+		return 0;
+	}
+
 	ret = mhi_pm_suspend(ab_pci->mhi_ctrl);
 	if (ret) {
 		ath11k_warn(ab, "failed to suspend mhi: %d", ret);
@@ -482,6 +494,17 @@ int ath11k_mhi_resume(struct ath11k_pci *ab_pci)
 {
 	struct ath11k_base *ab = ab_pci->ab;
 	int ret;
+
+	if (of_machine_is_compatible("xiaomi,psyche") &&
+	    ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
+	    test_bit(ATH11K_FLAG_WOW_SUSPENDED, &ab->dev_flags)) {
+		ret = psyche_mhi_fast_resume(ab_pci->mhi_ctrl);
+		if (ret) {
+			ath11k_warn(ab, "failed to fast-resume mhi: %d", ret);
+			return ret;
+		}
+		return 0;
+	}
 
 	/* Do force MHI resume as some devices like QCA6390, WCN6855
 	 * are not in M3 state but they are functional. So just ignore

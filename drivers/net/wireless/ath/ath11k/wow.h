@@ -11,6 +11,7 @@ struct ath11k_wow {
 	u32 max_num_patterns;
 	struct completion wakeup_completed;
 	struct wiphy_wowlan_support wowlan_support;
+	bool rx_refill_pending;
 };
 
 struct rfc1042_hdr {
@@ -28,6 +29,7 @@ struct rfc1042_hdr {
 #ifdef CONFIG_PM
 
 int ath11k_wow_init(struct ath11k *ar);
+int ath11k_wow_set_default_config(struct ath11k *ar);
 int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan);
 int ath11k_wow_op_resume(struct ieee80211_hw *hw);
@@ -38,6 +40,11 @@ int ath11k_wow_wakeup(struct ath11k_base *ab);
 #else
 
 static inline int ath11k_wow_init(struct ath11k *ar)
+{
+	return 0;
+}
+
+static inline int ath11k_wow_set_default_config(struct ath11k *ar)
 {
 	return 0;
 }

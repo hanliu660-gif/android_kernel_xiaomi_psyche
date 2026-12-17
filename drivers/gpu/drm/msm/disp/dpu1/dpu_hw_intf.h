@@ -132,6 +132,8 @@ struct dpu_hw_intf {
 	struct dpu_hw_intf_ops ops;
 };
 
+void dpu_hw_intf_update_tearcheck_vsync_count(struct dpu_hw_intf *intf, u32 count);
+
 struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 				     const struct dpu_intf_cfg *cfg,
 				     void __iomem *addr,

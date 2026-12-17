@@ -423,6 +423,62 @@ static void dpu_encoder_phys_cmd_tearcheck_config(
 		phys_enc->hw_pp->ops.enable_tearcheck(phys_enc->hw_pp, &tc_cfg);
 }
 
+static int dpu_cmd_wait_rdptr(struct dpu_encoder_phys *phys, unsigned int timeout_ms)
+{
+	struct dpu_encoder_phys_cmd *cmd = to_dpu_encoder_phys_cmd(phys);
+	int seq = atomic_read(&phys->vsync_cnt);
+
+	if (!wait_event_timeout(cmd->pending_vblank_wq,
+				atomic_read(&phys->vsync_cnt) != seq,
+				msecs_to_jiffies(timeout_ms)))
+		return -ETIMEDOUT;
+	return 0;
+}
+
+int dpu_encoder_phys_cmd_seamless_mode_set(struct dpu_encoder_phys *phys_enc,
+					   const struct drm_display_mode *adj_mode)
+{
+	u32 fps = drm_mode_vrefresh(adj_mode);
+	unsigned long vsync_hz, flags;
+	int ret, sync;
+	u32 count;
+
+	if (!phys_enc->has_intf_te || !phys_enc->irq[INTR_IDX_RDPTR] ||
+	    !fps || !adj_mode->vtotal || adj_mode->vdisplay != phys_enc->cached_mode.vdisplay)
+		return -EINVAL;
+
+	/* clk_get_rate() can sleep. Only the line period changes on Psyche. */
+	vsync_hz = dpu_kms_get_clk_rate(phys_enc->dpu_kms, "vsync");
+	count = vsync_hz / (adj_mode->vtotal * fps);
+	if (!count || count > GENMASK(18, 0))
+		return -EINVAL;
+
+	ret = dpu_encoder_phys_cmd_control_vblank_irq(phys_enc, true);
+	if (ret)
+		return ret;
+
+	/* Hold RD_PTR continuously across the panel transaction. */
+	ret = dpu_cmd_wait_rdptr(phys_enc, 50);
+	if (ret)
+		goto out;
+	ret = psyche_dpu_apply_seamless_fps(fps);
+	if (ret)
+		goto out;
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, flags);
+	dpu_hw_intf_update_tearcheck_vsync_count(phys_enc->hw_intf, count);
+	phys_enc->cached_mode = *adj_mode;
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);
+
+	/* The panel has switched. A late IRQ must not roll back the mode caches. */
+	sync = dpu_cmd_wait_rdptr(phys_enc, 50);
+	if (sync)
+		pr_warn_ratelimited("post-switch RD_PTR wait failed: %d\n", sync);
+out:
+	dpu_encoder_phys_cmd_control_vblank_irq(phys_enc, false);
+	return ret;
+}
+
 static void _dpu_encoder_phys_cmd_pingpong_config(
 		struct dpu_encoder_phys *phys_enc)
 {

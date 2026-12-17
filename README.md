@@ -1,6 +1,12 @@
 # Xiaomi 12X (psyche) · Linux 6.18.32
 
-面向 ColorOS 17 移植的社区内核源码仓库，基于 [Android Common Kernel](https://android.googlesource.com/kernel/common/+/b1e96f99cc54fce82ed2e4f3ddc909e5e25fa5a3)。小米 12X 设备适配与 `v1.0.5-6.18.32` 正式版全部内核变更均已合入源码（已剥离开发期诊断代码）。此仓库为纯净 GPL-2.0 内核源码，不含 KernelSU、SUSFS、厂商固件、系统镜像或签名密钥。
+面向 ColorOS 17 移植的社区内核源码仓库，基于 [Android Common Kernel](https://android.googlesource.com/kernel/common/+/b1e96f99cc54fce82ed2e4f3ddc909e5e25fa5a3)。小米 12X 设备适配已同步至 `v1.0.6-6.18.32`。此仓库为纯净 GPL-2.0 内核源码，不含提权扩展、厂商固件、系统镜像或签名密钥。
+
+## 内核更新（`v1.0.6-6.18.32`）
+
+- QCA6390 支持连接态 WoW，完善 P2P 接口、双 PCIe 控制器休眠和 SDX55M 快速唤醒。Wi-Fi 与蓝牙地址按设备派生。
+- L3A 无缝切换刷新率时保持 RD_PTR 中断引用，分三组发送 LP DCS 命令，更新行计数后等待一次 RD_PTR。移除切换实验参数。
+- 修复 Venus 解码器运行时电源管理、采集缓冲区缓存提示与丢帧时间戳处理，调整 AW8697 触觉反馈。
 
 ## 已发布特性（`v1.0.5-6.18.32`）
 

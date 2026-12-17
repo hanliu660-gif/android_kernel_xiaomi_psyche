@@ -1759,6 +1759,22 @@ int ath11k_qmi_host_cap_send(struct ath11k_base *ab)
 
 	req.nm_modem |= PLATFORM_CAP_PCIE_PME_D3COLD;
 
+	if (ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
+	    of_machine_is_compatible("xiaomi,psyche") &&
+	    ab->wake_irq > 0) {
+		int num_vectors = 0;
+		u32 user_base_data = 0, base_vector = 0;
+
+		if (!ath11k_get_user_msi_vector(ab, "WAKE", &num_vectors,
+						&user_base_data,
+						&base_vector)) {
+			req.wake_msi_valid = 1;
+			req.wake_msi = user_base_data;
+			ath11k_dbg(ab, ATH11K_DBG_QMI, "qmi wake_msi=%u\n",
+				   req.wake_msi);
+		}
+	}
+
 	ath11k_dbg(ab, ATH11K_DBG_QMI, "host cap request\n");
 
 	ret = qmi_txn_init(&ab->qmi.handle, &txn,

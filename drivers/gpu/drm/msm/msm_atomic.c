@@ -21,7 +21,6 @@ extern void psyche_dpu_crtc_set_seamless_fps(struct drm_crtc *crtc,
 					     struct drm_crtc_state *state, u32 fps);
 extern u32 psyche_dpu_crtc_get_seamless_fps(struct drm_crtc *crtc,
 					    struct drm_crtc_state *state);
-extern int psyche_dpu_apply_seamless_fps(u32 fps);
 #else
 static inline bool psyche_dpu_seamless_fps_ready(void) { return false; }
 static inline void psyche_dpu_crtc_set_seamless_fps(struct drm_crtc *crtc,
@@ -29,7 +28,6 @@ static inline void psyche_dpu_crtc_set_seamless_fps(struct drm_crtc *crtc,
 						    u32 fps) {}
 static inline u32 psyche_dpu_crtc_get_seamless_fps(struct drm_crtc *crtc,
 						   struct drm_crtc_state *state) { return 0; }
-static inline int psyche_dpu_apply_seamless_fps(u32 fps) { return -ENODEV; }
 #endif
 
 static u32 psyche_normalize_fps(const struct drm_display_mode *mode)
@@ -300,18 +298,21 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 		if (ret)
 			return ret;
 
-		if (psyche_dpu_seamless_fps_ready()) {
+		if (psyche_dpu_seamless_fps_ready() && is_power_of_2(get_crtc_mask(state))) {
 			for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
 						      new_crtc_state, i) {
-				u32 old_fps, new_fps;
+				u32 old_fps, new_fps, applied_fps;
+				unsigned long flags;
 
-				if (!new_crtc_state->mode_changed ||
-				    (force_modeset_mask & drm_crtc_mask(crtc)))
+				if (force_modeset_mask & drm_crtc_mask(crtc))
 					continue;
 				if (!old_crtc_state->enable || !old_crtc_state->active ||
 				    !new_crtc_state->enable || !new_crtc_state->active)
 					continue;
-				if (new_crtc_state->active_changed ||
+				if (old_crtc_state->self_refresh_active ||
+				    new_crtc_state->self_refresh_active ||
+				    hweight32(new_crtc_state->encoder_mask) != 1 ||
+				    new_crtc_state->active_changed ||
 				    new_crtc_state->connectors_changed ||
 				    old_crtc_state->encoder_mask != new_crtc_state->encoder_mask)
 					continue;
@@ -322,7 +323,17 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 					continue;
 				old_fps = psyche_normalize_fps(&old_crtc_state->mode);
 				new_fps = psyche_normalize_fps(&new_crtc_state->mode);
-				if (!old_fps || !new_fps || old_fps == new_fps)
+				if (!old_fps || !new_fps ||
+				    drm_mode_vrefresh(&new_crtc_state->adjusted_mode) != new_fps)
+					continue;
+
+				/* Nonblocking tails can run without crtc->mutex. */
+				spin_lock_irqsave(&dev->vblank_time_lock, flags);
+				applied_fps = psyche_normalize_fps(&crtc->hwmode);
+				spin_unlock_irqrestore(&dev->vblank_time_lock, flags);
+
+				/* Retry failed switches even on a plain page flip. */
+				if (old_fps == new_fps && (!applied_fps || applied_fps == new_fps))
 					continue;
 
 				/*
@@ -351,6 +362,36 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 		drm_self_refresh_helper_alter_state(state);
 		return 0;
 	}
+}
+
+static void msm_commit_modeset_disables(struct drm_atomic_state *state, unsigned int mask)
+{
+	struct drm_device *dev = state->dev;
+	struct drm_crtc_state *new_state;
+	struct drm_crtc *crtc;
+	int i;
+
+	/*
+	 * For a seamless commit nothing needs disabling or reprogramming here.
+	 * The generic helper would publish the requested timestamps even on
+	 * failure, and overwrite the locked timestamp update on success.
+	 */
+	if (is_power_of_2(mask)) {
+		for_each_new_crtc_in_state(state, crtc, new_state, i) {
+			struct drm_display_mode applied;
+
+			if (!psyche_dpu_crtc_get_seamless_fps(crtc, new_state) ||
+			    drm_atomic_crtc_needs_modeset(new_state))
+				break;
+
+			applied = crtc->mode;
+			drm_atomic_helper_update_legacy_modeset_state(dev, state);
+			crtc->mode = applied;
+			return;
+		}
+	}
+
+	drm_atomic_helper_commit_modeset_disables(dev, state);
 }
 
 void msm_atomic_commit_tail(struct drm_atomic_state *state)
@@ -384,32 +425,10 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	if (kms->funcs->prepare_commit)
 		kms->funcs->prepare_commit(kms, state);
 
-	if (of_machine_is_compatible("xiaomi,psyche")) {
-		struct drm_crtc *crtc;
-		struct drm_crtc_state *new_crtc_state;
-		int i;
-
-		for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
-			u32 fps = psyche_dpu_crtc_get_seamless_fps(crtc, new_crtc_state);
-
-			if (!fps)
-				continue;
-			if (psyche_dpu_apply_seamless_fps(fps) == 0) {
-				struct drm_display_mode hwmode = new_crtc_state->adjusted_mode;
-
-				if (!hwmode.crtc_clock)
-					drm_mode_set_crtcinfo(&hwmode, 0);
-				crtc->mode = new_crtc_state->mode;
-				crtc->hwmode = hwmode;
-				drm_calc_timestamping_constants(crtc, &hwmode);
-			}
-		}
-	}
-
 	/*
 	 * Push atomic updates down to hardware:
 	 */
-	drm_atomic_helper_commit_modeset_disables(dev, state);
+	msm_commit_modeset_disables(state, crtc_mask);
 	drm_atomic_helper_commit_planes(dev, state, 0);
 	drm_atomic_helper_commit_modeset_enables(dev, state);
 

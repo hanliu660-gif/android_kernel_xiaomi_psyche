@@ -291,6 +291,10 @@ enum ath11k_dev_flags {
 	ATH11K_FLAG_FTM_SEGMENTED,
 	ATH11K_FLAG_RESTART_VALID,
 	ATH11K_FLAG_RESTART_BLOCKED,
+	ATH11K_FLAG_WOW_SUSPENDED,
+	ATH11K_FLAG_WOW_WAKE_ARMED,
+	ATH11K_FLAG_WOW_WAKE_SEEN,
+	ATH11K_FLAG_WOW_MSI_WAKE_SEEN,
 };
 
 enum ath11k_monitor_flags {
@@ -1052,6 +1056,7 @@ struct ath11k_base {
 	wait_queue_head_t peer_mapping_wq;
 	u8 mac_addr[ETH_ALEN];
 	int irq_num[ATH11K_IRQ_NUM_MAX];
+	int wake_irq;
 	struct ath11k_ext_irq_grp ext_irq_grp[ATH11K_EXT_IRQ_GRP_NUM_MAX];
 	struct ath11k_targ_cap target_caps;
 	u32 ext_service_bitmap[WMI_SERVICE_EXT_BM_SIZE];

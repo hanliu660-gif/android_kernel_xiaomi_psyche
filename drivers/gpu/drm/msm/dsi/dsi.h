@@ -76,6 +76,15 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 			struct msm_dsi_phy_shared_timings *phy_shared_timings,
 			bool is_bonded_dsi, struct msm_dsi_phy *phy);
 int msm_dsi_host_power_off(struct mipi_dsi_host *host);
+#ifdef CONFIG_DRM_MSM_DSI
+void msm_dsi_seamless_mode_set(struct msm_dsi *dsi, const struct drm_display_mode *mode);
+#else
+static inline void msm_dsi_seamless_mode_set(struct msm_dsi *dsi,
+					     const struct drm_display_mode *mode)
+{
+}
+#endif
+
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode);
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,

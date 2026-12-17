@@ -23,6 +23,12 @@ static inline bool psyche_perst_driven_high(void)
 }
 #endif
 
+enum psyche_pcie_link_state {
+	PSYCHE_PCIE_LINK_UP = 0,
+	PSYCHE_PCIE_LINK_DOWN,
+	PSYCHE_PCIE_LINK_UNKNOWN,
+};
+
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
 struct device;
 struct mhi_controller;
@@ -40,6 +46,8 @@ unsigned int psyche_l0_db_mode(void);
 int psyche_pcie2_l0_acquire(u32 *before, u32 *after, u32 *wait_us);
 void psyche_pcie2_l0_release(void);
 bool psyche_pcie2_link_ready(void);
+enum psyche_pcie_link_state psyche_pcie2_link_state(void);
+bool psyche_pcie0_resume_ready(void);
 bool psyche_pcie2_resume_ready(void);
 u32 psyche_pcie2_ltssm(void);
 unsigned int psyche_mission_mode(void);
@@ -62,16 +70,31 @@ static inline void psyche_mhi_fast_query(struct mhi_controller *c,
 	out->ready = false;
 	out->saved_wake_set = false;
 }
+
+static inline enum psyche_pcie_link_state psyche_pcie2_link_state(void)
+{
+	return PSYCHE_PCIE_LINK_UP;
+}
+
+static inline bool psyche_pcie0_resume_ready(void)
+{
+	return true;
+}
+
+static inline bool psyche_pcie2_resume_ready(void)
+{
+	return true;
+}
 #endif
 
 struct dw_pcie_rp;
 
 #if IS_BUILTIN(CONFIG_PCIE_QCOM) && IS_BUILTIN(CONFIG_PHY_QCOM_QMP_PCIE) && \
 	IS_BUILTIN(CONFIG_RPMSG) && defined(CONFIG_PM_SLEEP)
-bool psyche_pcie2_msi_intercept(struct dw_pcie_rp *pp, unsigned int irq);
+bool psyche_pcie_msi_intercept(struct dw_pcie_rp *pp, unsigned int irq);
 #else
-static inline bool psyche_pcie2_msi_intercept(struct dw_pcie_rp *pp,
-					      unsigned int irq)
+static inline bool psyche_pcie_msi_intercept(struct dw_pcie_rp *pp,
+					     unsigned int irq)
 {
 	return false;
 }

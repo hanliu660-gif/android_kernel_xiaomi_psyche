@@ -50,5 +50,8 @@ int ath11k_pcic_register_pci_ops(struct ath11k_base *ab,
 int ath11k_pcic_read(struct ath11k_base *ab, void *buf, u32 start, u32 end);
 void ath11k_pci_enable_ce_irqs_except_wake_irq(struct ath11k_base *ab);
 void ath11k_pci_disable_ce_irqs_except_wake_irq(struct ath11k_base *ab);
+void ath11k_pcic_wake_irq_drain(struct ath11k_base *ab);
+void ath11k_pcic_ce_wake_irq_arm(struct ath11k_base *ab);
+bool ath11k_pcic_ce_wake_irq_disarm(struct ath11k_base *ab);
 
 #endif

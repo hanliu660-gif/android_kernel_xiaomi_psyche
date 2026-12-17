@@ -11,6 +11,9 @@
 #include <linux/inetdevice.h>
 #include <net/if_inet6.h>
 #include <net/ipv6.h>
+#include <linux/ctype.h>
+#include <linux/hex.h>
+#include <linux/of.h>
 
 #include "mac.h"
 #include "core.h"
@@ -6439,13 +6442,17 @@ static void ath11k_mac_op_stop(struct ieee80211_hw *hw, bool suspend)
 	ath11k_mac_drain_tx(ar);
 
 	mutex_lock(&ar->conf_mutex);
-	ret = ath11k_mac_config_mon_status_default(ar, false);
-	if (ret)
-		ath11k_err(ar->ab, "failed to clear rx_filter for monitor status ring: (%d)\n",
-			   ret);
+	if (ar->state != ATH11K_STATE_WEDGED &&
+	    !test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags)) {
+		ret = ath11k_mac_config_mon_status_default(ar, false);
+		if (ret)
+			ath11k_err(ar->ab, "failed to clear rx_filter for monitor status ring: (%d)\n",
+				   ret);
+	}
 
 	clear_bit(ATH11K_CAC_RUNNING, &ar->dev_flags);
-	ar->state = ATH11K_STATE_OFF;
+	if (ar->state != ATH11K_STATE_WEDGED)
+		ar->state = ATH11K_STATE_OFF;
 	mutex_unlock(&ar->conf_mutex);
 
 	cancel_delayed_work_sync(&ar->scan.timeout);
@@ -6757,7 +6764,8 @@ static void ath11k_mac_bcn_tx_work(struct work_struct *work)
 						bcn_tx_work);
 
 	mutex_lock(&arvif->ar->conf_mutex);
-	ath11k_mac_bcn_tx_event(arvif);
+	if (!test_bit(ATH11K_FLAG_WOW_SUSPENDED, &arvif->ar->ab->dev_flags))
+		ath11k_mac_bcn_tx_event(arvif);
 	mutex_unlock(&arvif->ar->conf_mutex);
 }
 
@@ -7012,8 +7020,9 @@ err_peer_del:
 err_vdev_del:
 	ath11k_mac_vdev_delete(ar, arvif);
 	spin_lock_bh(&ar->data_lock);
-	list_del(&arvif->list);
+	list_del_init(&arvif->list);
 	spin_unlock_bh(&ar->data_lock);
+	arvif->ar = NULL;
 
 err:
 	mutex_unlock(&ar->conf_mutex);
@@ -7041,10 +7050,18 @@ static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
 	int ret;
 	int i;
 
+	if (!arvif->ar)
+		return;
+
 	cancel_delayed_work_sync(&arvif->connection_loss_work);
 	cancel_work_sync(&arvif->bcn_tx_work);
 
 	mutex_lock(&ar->conf_mutex);
+
+	if (!arvif->ar || list_empty(&arvif->list)) {
+		mutex_unlock(&ar->conf_mutex);
+		return;
+	}
 
 	ath11k_dbg(ab, ATH11K_DBG_MAC, "remove interface (vdev %d)\n",
 		   arvif->vdev_id);
@@ -7085,7 +7102,12 @@ static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
 
 err_vdev_del:
 	spin_lock_bh(&ar->data_lock);
-	list_del(&arvif->list);
+	list_del_init(&arvif->list);
+	if (arvif->vdev_type == WMI_VDEV_TYPE_AP) {
+		kfree(arvif->u.ap.noa_data);
+		arvif->u.ap.noa_data = NULL;
+		arvif->u.ap.noa_len = 0;
+	}
 	spin_unlock_bh(&ar->data_lock);
 
 	ath11k_peer_cleanup(ar, arvif->vdev_id);
@@ -7105,7 +7127,55 @@ err_vdev_del:
 
 	/* TODO: recalc traffic pause state based on the available vdevs */
 
+	arvif->ar = NULL;
 	mutex_unlock(&ar->conf_mutex);
+}
+
+static int ath11k_mac_op_change_interface(struct ieee80211_hw *hw,
+					  struct ieee80211_vif *vif,
+					  enum nl80211_iftype new_type,
+					  bool new_p2p)
+{
+	struct ath11k *ar = hw->priv;
+	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
+	enum nl80211_iftype old_type = vif->type;
+	bool old_p2p = vif->p2p;
+	int ret, fbret;
+
+	mutex_lock(&ar->conf_mutex);
+	if (ar->state != ATH11K_STATE_ON) {
+		mutex_unlock(&ar->conf_mutex);
+		return -EBUSY;
+	}
+	if (new_type == NL80211_IFTYPE_AP &&
+	    ar->num_peers > (ar->max_num_peers - 1)) {
+		mutex_unlock(&ar->conf_mutex);
+		return -ENOBUFS;
+	}
+	mutex_unlock(&ar->conf_mutex);
+
+	ath11k_mac_op_remove_interface(hw, vif);
+
+	vif->type = new_type;
+	vif->p2p = new_p2p;
+
+	ret = ath11k_mac_op_add_interface(hw, vif);
+	if (ret) {
+		vif->type = old_type;
+		vif->p2p = old_p2p;
+		fbret = ath11k_mac_op_add_interface(hw, vif);
+		if (fbret) {
+			ath11k_warn(ar->ab,
+				    "failed to restore vif %pM after change_interface (%d): %d\n",
+				    vif->addr, ret, fbret);
+			mutex_lock(&ar->conf_mutex);
+			arvif->ar = NULL;
+			INIT_LIST_HEAD(&arvif->list);
+			mutex_unlock(&ar->conf_mutex);
+		}
+	}
+
+	return ret;
 }
 
 /* FIXME: Has to be verified. */
@@ -9912,6 +9982,7 @@ static const struct ieee80211_ops ath11k_ops = {
 	.reconfig_complete              = ath11k_mac_op_reconfig_complete,
 	.add_interface                  = ath11k_mac_op_add_interface,
 	.remove_interface		= ath11k_mac_op_remove_interface,
+	.change_interface		= ath11k_mac_op_change_interface,
 	.update_vif_offload		= ath11k_mac_op_update_vif_offload,
 	.config                         = ath11k_mac_op_config,
 	.bss_info_changed               = ath11k_mac_op_bss_info_changed,
@@ -10112,14 +10183,27 @@ static void ath11k_mac_setup_mac_address_list(struct ath11k *ar)
 	memcpy(addresses[0].addr, ar->mac_addr, ETH_ALEN);
 	for (i = 1; i < n_addresses; i++) {
 		memcpy(addresses[i].addr, ar->mac_addr, ETH_ALEN);
-		/* set Local Administered Address bit */
-		addresses[i].addr[0] |= 0x2;
-
-		addresses[i].addr[0] += (i - 1) << 4;
+		if (addresses[i].addr[0] & 0x2) {
+			/* Base MAC is already locally administered: step upper nibble */
+			addresses[i].addr[0] += i << 4;
+		} else {
+			/* set Local Administered Address bit */
+			addresses[i].addr[0] |= 0x2;
+			addresses[i].addr[0] += (i - 1) << 4;
+		}
 	}
 
 	ar->hw->wiphy->addresses = addresses;
 	ar->hw->wiphy->n_addresses = n_addresses;
+}
+
+static u16 ath11k_mac_interface_modes(const struct ath11k_base *ab)
+{
+	u16 modes = ab->hw_params.interface_modes;
+
+	if (of_machine_is_compatible("xiaomi,psyche"))
+		modes &= ~BIT(NL80211_IFTYPE_P2P_DEVICE);
+	return modes;
 }
 
 static int ath11k_mac_setup_iface_combinations(struct ath11k *ar)
@@ -10128,9 +10212,11 @@ static int ath11k_mac_setup_iface_combinations(struct ath11k *ar)
 	struct ieee80211_iface_combination *combinations;
 	struct ieee80211_iface_limit *limits;
 	int n_limits, n_combos;
-	bool p2p;
+	u16 modes = ath11k_mac_interface_modes(ab);
+	bool p2p_dev, p2p_group;
 
-	p2p = ab->hw_params.interface_modes & BIT(NL80211_IFTYPE_P2P_DEVICE);
+	p2p_dev = modes & BIT(NL80211_IFTYPE_P2P_DEVICE);
+	p2p_group = modes & (BIT(NL80211_IFTYPE_P2P_CLIENT) | BIT(NL80211_IFTYPE_P2P_GO));
 
 	if (ab->hw_params.support_dual_stations)
 		n_combos = 2;
@@ -10141,7 +10227,7 @@ static int ath11k_mac_setup_iface_combinations(struct ath11k *ar)
 	if (!combinations)
 		return -ENOMEM;
 
-	if (p2p)
+	if (p2p_dev)
 		n_limits = 3;
 	else
 		n_limits = 2;
@@ -10184,9 +10270,13 @@ static int ath11k_mac_setup_iface_combinations(struct ath11k *ar)
 		combinations[1].num_different_channels = 2;
 	}
 
-	if (p2p) {
+	if (p2p_group) {
 		limits[1].types |= BIT(NL80211_IFTYPE_P2P_CLIENT) |
 			BIT(NL80211_IFTYPE_P2P_GO);
+		limits[1].types &= modes;
+	}
+
+	if (p2p_dev) {
 		limits[2].max = 1;
 		limits[2].types |= BIT(NL80211_IFTYPE_P2P_DEVICE);
 	}
@@ -10321,7 +10411,7 @@ static int __ath11k_mac_register(struct ath11k *ar)
 	ar->hw->wiphy->available_antennas_rx = cap->rx_chain_mask;
 	ar->hw->wiphy->available_antennas_tx = cap->tx_chain_mask;
 
-	ar->hw->wiphy->interface_modes = ab->hw_params.interface_modes;
+	ar->hw->wiphy->interface_modes = ath11k_mac_interface_modes(ab);
 
 	if (ab->hw_params.single_pdev_only && ar->supports_6ghz)
 		ieee80211_hw_set(ar->hw, SINGLE_SCAN_ON_ALL_BANDS);
@@ -10479,6 +10569,12 @@ static int __ath11k_mac_register(struct ath11k *ar)
 		goto err_free_if_combs;
 	}
 
+	ret = ath11k_wow_set_default_config(ar);
+	if (ret) {
+		ath11k_warn(ar->ab, "failed to set default wow config: %d\n", ret);
+		goto err_unregister_hw;
+	}
+
 	if (!ab->hw_params.supports_monitor)
 		/* There's a race between calling ieee80211_register_hw()
 		 * and here where the monitor mode is enabled for a little
@@ -10527,6 +10623,85 @@ err:
 	return ret;
 }
 
+static bool ath11k_psyche_is_dummy_mac(const u8 *addr)
+{
+	/* Qualcomm/Atheros generic BDF/OTP placeholder OUIs */
+	return (addr[0] == 0x00 && addr[1] == 0x03 && addr[2] == 0x7f) ||
+	       (addr[0] == 0x00 && addr[1] == 0x0a && addr[2] == 0xf5) ||
+	       (addr[0] == 0x02 && addr[1] == 0x00 && addr[2] == 0x00);
+}
+
+static bool ath11k_psyche_read_boot_serial_id(u8 out[4])
+{
+	struct device_node *chosen;
+	const char *bootargs, *p, *val, *end;
+	size_t len, i;
+	u32 id = 0;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return false;
+
+	if (of_property_read_string(chosen, "bootargs", &bootargs)) {
+		of_node_put(chosen);
+		return false;
+	}
+
+	p = bootargs;
+	val = NULL;
+	while ((p = strstr(p, "androidboot.serialno=")) != NULL) {
+		if (p == bootargs || isspace((unsigned char)p[-1])) {
+			val = p + strlen("androidboot.serialno=");
+			break;
+		}
+		p += strlen("androidboot.serialno=");
+	}
+
+	if (!val || !*val || isspace((unsigned char)*val)) {
+		of_node_put(chosen);
+		return false;
+	}
+
+	end = val;
+	while (*end && !isspace((unsigned char)*end))
+		end++;
+	len = end - val;
+
+	if (len == 8) {
+		bool all_hex = true;
+
+		for (i = 0; i < 8; i++) {
+			int d = hex_to_bin(val[i]);
+
+			if (d < 0) {
+				all_hex = false;
+				break;
+			}
+			id = (id << 4) | (u32)d;
+		}
+		if (!all_hex)
+			id = 0;
+	}
+
+	if (!id) {
+		u32 hash = 0x811c9dc5U;
+
+		for (i = 0; i < len; i++) {
+			hash ^= (u8)val[i];
+			hash *= 0x01000193U;
+		}
+		id = hash ? hash : 0x5a5a5a5aU;
+	}
+
+	of_node_put(chosen);
+
+	out[0] = (id >> 24) & 0xff;
+	out[1] = (id >> 16) & 0xff;
+	out[2] = (id >> 8) & 0xff;
+	out[3] = id & 0xff;
+	return true;
+}
+
 int ath11k_mac_register(struct ath11k_base *ab)
 {
 	struct ath11k *ar;
@@ -10547,6 +10722,24 @@ int ath11k_mac_register(struct ath11k_base *ab)
 		return ret;
 
 	device_get_mac_address(ab->dev, mac_addr);
+
+	if (ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
+	    of_machine_is_compatible("xiaomi,psyche") &&
+	    is_zero_ether_addr(mac_addr)) {
+		if (!is_valid_ether_addr(ab->mac_addr) ||
+		    ath11k_psyche_is_dummy_mac(ab->mac_addr)) {
+			u8 id[4];
+
+			if (ath11k_psyche_read_boot_serial_id(id)) {
+				mac_addr[0] = 0x02;
+				mac_addr[1] = 0x12;
+				memcpy(&mac_addr[2], id, sizeof(id));
+			}
+		}
+		ath11k_info(ab, "psyche wifi mac: fw=%pM effective=%pM\n",
+			    ab->mac_addr,
+			    is_zero_ether_addr(mac_addr) ? ab->mac_addr : mac_addr);
+	}
 
 	for (i = 0; i < ab->num_radios; i++) {
 		pdev = &ab->pdevs[i];

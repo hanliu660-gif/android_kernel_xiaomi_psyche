@@ -18,16 +18,19 @@
 #include <linux/kernel.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devcoredump.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hex.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/acpi.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/pwrseq/consumer.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
@@ -1901,6 +1904,77 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
 	return 0;
 }
 
+static bool qca_psyche_read_boot_serial_id(u8 out[4])
+{
+	struct device_node *chosen;
+	const char *bootargs, *p, *val, *end;
+	size_t len, i;
+	u32 id = 0;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return false;
+
+	if (of_property_read_string(chosen, "bootargs", &bootargs)) {
+		of_node_put(chosen);
+		return false;
+	}
+
+	p = bootargs;
+	val = NULL;
+	while ((p = strstr(p, "androidboot.serialno=")) != NULL) {
+		if (p == bootargs || isspace((unsigned char)p[-1])) {
+			val = p + strlen("androidboot.serialno=");
+			break;
+		}
+		p += strlen("androidboot.serialno=");
+	}
+
+	if (!val || !*val || isspace((unsigned char)*val)) {
+		of_node_put(chosen);
+		return false;
+	}
+
+	end = val;
+	while (*end && !isspace((unsigned char)*end))
+		end++;
+	len = end - val;
+
+	if (len == 8) {
+		bool all_hex = true;
+
+		for (i = 0; i < 8; i++) {
+			int d = hex_to_bin(val[i]);
+
+			if (d < 0) {
+				all_hex = false;
+				break;
+			}
+			id = (id << 4) | (u32)d;
+		}
+		if (!all_hex)
+			id = 0;
+	}
+
+	if (!id) {
+		u32 hash = 0x811c9dc5U;
+
+		for (i = 0; i < len; i++) {
+			hash ^= (u8)val[i];
+			hash *= 0x01000193U;
+		}
+		id = hash ? hash : 0x5a5a5a5aU;
+	}
+
+	of_node_put(chosen);
+
+	out[0] = (id >> 24) & 0xff;
+	out[1] = (id >> 16) & 0xff;
+	out[2] = (id >> 8) & 0xff;
+	out[3] = id & 0xff;
+	return true;
+}
+
 static int qca_setup(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
@@ -2069,6 +2143,31 @@ out:
 		hu->hdev->set_bdaddr = qca_set_bdaddr_rome;
 	else
 		hu->hdev->set_bdaddr = qca_set_bdaddr;
+
+	if (soc_type == QCA_QCA6390 &&
+	    of_machine_is_compatible("xiaomi,psyche") &&
+	    hci_test_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY) &&
+	    !bacmp(&hdev->public_addr, BDADDR_ANY)) {
+		bdaddr_t dt_ba = {};
+		bool has_dt_ba = hu->serdev &&
+				 !device_property_read_u8_array(&hu->serdev->dev,
+								"local-bd-address",
+								dt_ba.b,
+								sizeof(dt_ba.b)) &&
+				 bacmp(&dt_ba, BDADDR_ANY);
+		u8 id[4];
+
+		if (!has_dt_ba && qca_psyche_read_boot_serial_id(id)) {
+			hdev->public_addr.b[5] = 0x02;
+			hdev->public_addr.b[4] = 0x13;
+			hdev->public_addr.b[3] = id[0];
+			hdev->public_addr.b[2] = id[1];
+			hdev->public_addr.b[1] = id[2];
+			hdev->public_addr.b[0] = id[3];
+			bt_dev_info(hdev, "QCA Psyche derived BD_ADDR %pMR",
+				    &hdev->public_addr);
+		}
+	}
 
 	if (soc_type == QCA_QCA2066)
 		qca_configure_hfp_offload(hdev);

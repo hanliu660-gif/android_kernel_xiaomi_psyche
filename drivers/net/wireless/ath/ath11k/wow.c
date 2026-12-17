@@ -5,16 +5,37 @@
  */
 
 #include <linux/delay.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
 
 #include "mac.h"
 
 #include <net/mac80211.h>
 #include "core.h"
 #include "hif.h"
+#include "pcic.h"
 #include "debug.h"
 #include "wmi.h"
 #include "wow.h"
 #include "dp_rx.h"
+
+/* This tree groups WoW pattern commands under WMI debug. */
+#define ATH11K_DBG_WOW ATH11K_DBG_WMI
+
+static bool ath11k_wow_data_only_pattern;
+module_param_named(wow_data_only_pattern, ath11k_wow_data_only_pattern, bool, 0644);
+MODULE_PARM_DESC(wow_data_only_pattern, "Restrict Psyche native Wi-Fi unicast wake to data frames");
+
+static bool ath11k_wow_drv_en = true;
+module_param_named(wow_drv_en, ath11k_wow_drv_en, bool, 0644);
+MODULE_PARM_DESC(wow_drv_en,
+		 "Enable Psyche QCA6390 Connected WoW + DRV fast-suspend");
+
+static bool ath11k_psyche_wow_drv(struct ath11k_base *ab)
+{
+	return ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
+	       of_machine_is_compatible("xiaomi,psyche");
+}
 
 static const struct wiphy_wowlan_support ath11k_wowlan_support = {
 	.flags = WIPHY_WOWLAN_DISCONNECT |
@@ -63,7 +84,7 @@ int ath11k_wow_enable(struct ath11k_base *ab)
 	return -ETIMEDOUT;
 }
 
-int ath11k_wow_wakeup(struct ath11k_base *ab)
+static int __ath11k_wow_wakeup(struct ath11k_base *ab, bool reinit)
 {
 	struct ath11k *ar = ath11k_ab_to_ar(ab, 0);
 	int ret;
@@ -75,7 +96,8 @@ int ath11k_wow_wakeup(struct ath11k_base *ab)
 	if (ab->hw_params.smp2p_wow_exit)
 		return 0;
 
-	reinit_completion(&ab->wow.wakeup_completed);
+	if (reinit)
+		reinit_completion(&ab->wow.wakeup_completed);
 
 	ret = ath11k_wmi_wow_host_wakeup_ind(ar);
 	if (ret) {
@@ -91,6 +113,11 @@ int ath11k_wow_wakeup(struct ath11k_base *ab)
 	}
 
 	return 0;
+}
+
+int ath11k_wow_wakeup(struct ath11k_base *ab)
+{
+	return __ath11k_wow_wakeup(ab, true);
 }
 
 static int ath11k_wow_vif_cleanup(struct ath11k_vif *arvif)
@@ -349,15 +376,23 @@ static int ath11k_vif_wow_set_wakeups(struct ath11k_vif *arvif,
 	int ret, i;
 	unsigned long wow_mask = 0;
 	struct ath11k *ar = arvif->ar;
+	bool psyche_drv = ath11k_psyche_wow_drv(ar->ab);
+	bool wake_all = wowlan->any ||
+			(psyche_drv && !wowlan->n_patterns &&
+			 wowlan->magic_pkt && !wowlan->disconnect);
 	const struct cfg80211_pkt_pattern *patterns = wowlan->patterns;
 	int pattern_id = 0;
 
 	/* Setup requested WOW features */
 	switch (arvif->vdev_type) {
 	case WMI_VDEV_TYPE_IBSS:
+		if (!arvif->is_up)
+			return 0;
 		__set_bit(WOW_BEACON_EVENT, &wow_mask);
 		fallthrough;
 	case WMI_VDEV_TYPE_AP:
+		if (!arvif->is_up)
+			return 0;
 		__set_bit(WOW_DEAUTH_RECVD_EVENT, &wow_mask);
 		__set_bit(WOW_DISASSOC_RECVD_EVENT, &wow_mask);
 		__set_bit(WOW_PROBE_REQ_WPS_IE_EVENT, &wow_mask);
@@ -367,15 +402,28 @@ static int ath11k_vif_wow_set_wakeups(struct ath11k_vif *arvif,
 		__set_bit(WOW_RA_MATCH_EVENT, &wow_mask);
 		break;
 	case WMI_VDEV_TYPE_STA:
-		if (wowlan->disconnect) {
-			__set_bit(WOW_DEAUTH_RECVD_EVENT, &wow_mask);
-			__set_bit(WOW_DISASSOC_RECVD_EVENT, &wow_mask);
-			__set_bit(WOW_BMISS_EVENT, &wow_mask);
-			__set_bit(WOW_CSA_IE_EVENT, &wow_mask);
-		}
+		if (arvif->is_up) {
+			if (wake_all || wowlan->disconnect) {
+				__set_bit(WOW_DEAUTH_RECVD_EVENT, &wow_mask);
+				__set_bit(WOW_DISASSOC_RECVD_EVENT, &wow_mask);
+				__set_bit(WOW_BMISS_EVENT, &wow_mask);
+				__set_bit(WOW_CSA_IE_EVENT, &wow_mask);
+			}
 
-		if (wowlan->magic_pkt)
-			__set_bit(WOW_MAGIC_PKT_RECVD_EVENT, &wow_mask);
+			if (wake_all) {
+				__set_bit(WOW_HTT_EVENT, &wow_mask);
+				__set_bit(WOW_RA_MATCH_EVENT, &wow_mask);
+				if (arvif->rekey_data.enable_offload) {
+					__set_bit(WOW_GTK_ERR_EVENT, &wow_mask);
+				} else {
+					__set_bit(WOW_EAPOL_RECVD_EVENT, &wow_mask);
+					__set_bit(WOW_FOURWAY_HSHAKE_EVENT, &wow_mask);
+				}
+			}
+
+			if (wowlan->magic_pkt)
+				__set_bit(WOW_MAGIC_PKT_RECVD_EVENT, &wow_mask);
+		}
 
 		if (wowlan->nd_config) {
 			struct wmi_pno_scan_req *pno;
@@ -396,6 +444,8 @@ static int ath11k_vif_wow_set_wakeups(struct ath11k_vif *arvif,
 
 			kfree(pno);
 		}
+		if (!arvif->is_up)
+			goto apply_events;
 		break;
 	default:
 		break;
@@ -451,6 +501,71 @@ static int ath11k_vif_wow_set_wakeups(struct ath11k_vif *arvif,
 		__set_bit(WOW_PATTERN_MATCH_EVENT, &wow_mask);
 	}
 
+	/*
+	 * On Psyche QCA6390 Connected WoW, WOW_RA_MATCH_EVENT is IPv6 Router
+	 * Advertisement and WOW_HTT_EVENT is HTT control only. Mirror stock
+	 * qca_cld3 pmo_register_wow_default_patterns() by matching the STA's
+	 * live unicast destination MAC directly via WMI_WOW_ADD_WAKE_PATTERN
+	 * and enabling WOW_PATTERN_MATCH_EVENT so incoming unicast ICMP/TCP
+	 * wakes the AP from s2idle.
+	 */
+	if (psyche_drv && arvif->vdev_type == WMI_VDEV_TYPE_STA &&
+	    arvif->is_up && wake_all && pattern_id < ar->wow.max_num_patterns) {
+		bool native_wifi =
+			(ar->wmi->wmi_ab->wlan_resource_config.rx_decap_mode ==
+			 ATH11K_HW_TXRX_NATIVE_WIFI) &&
+			!(arvif->vif->offload_flags &
+			  IEEE80211_OFFLOAD_DECAP_ENABLED);
+		bool data_only = native_wifi && READ_ONCE(ath11k_wow_data_only_pattern);
+		u8 uc_pat[10] = { [0] = IEEE80211_FTYPE_DATA };
+		u8 uc_mask[10] = { [0] = IEEE80211_FCTL_FTYPE };
+		int start = data_only ? 0 : 4;
+		int offset = native_wifi ? start : 0;
+		int len = sizeof(uc_pat) - start;
+
+		ether_addr_copy(uc_pat + 4, arvif->vif->addr);
+		memset(uc_mask + 4, 0xff, ETH_ALEN);
+		ath11k_dbg(ar->ab, ATH11K_DBG_WOW,
+			   "wow unicast vdev=%u pattern_id=%u offset=%d len=%d ipv4_count=%u ipv6_count=%u data_only=%d\n",
+			   arvif->vdev_id, pattern_id, offset, len,
+			   arvif->arp_ns_offload.ipv4_count, arvif->arp_ns_offload.ipv6_count,
+			   data_only);
+		ret = ath11k_wmi_wow_add_pattern(ar, arvif->vdev_id, pattern_id,
+						 uc_pat + start, uc_mask + start, len, offset);
+		if (ret) {
+			ath11k_warn(ar->ab,
+				    "failed to add default unicast wow pattern to vdev %i: %d\n",
+				    arvif->vdev_id, ret);
+			return ret;
+		}
+		pattern_id++;
+		__set_bit(WOW_PATTERN_MATCH_EVENT, &wow_mask);
+
+		if (!arvif->arp_ns_offload.ipv4_count &&
+		    pattern_id < ar->wow.max_num_patterns) {
+			static const u8 arp_pat[2] = { 0x08, 0x06 };
+			static const u8 arp_mask[2] = { 0xff, 0xff };
+			int arp_off = native_wifi ?
+				sizeof(struct ieee80211_hdr_3addr) +
+				offsetof(struct rfc1042_hdr, snap_type) :
+				offsetof(struct ethhdr, h_proto);
+
+			ret = ath11k_wmi_wow_add_pattern(ar, arvif->vdev_id,
+							 pattern_id,
+							 arp_pat, arp_mask,
+							 sizeof(arp_pat),
+							 arp_off);
+			if (ret) {
+				ath11k_warn(ar->ab,
+					    "failed to add default arp wow pattern to vdev %i: %d\n",
+					    arvif->vdev_id, ret);
+				return ret;
+			}
+			pattern_id++;
+		}
+	}
+
+apply_events:
 	for (i = 0; i < WOW_EVENT_MAX; i++) {
 		if (!test_bit(i, &wow_mask))
 			continue;
@@ -539,6 +654,9 @@ static int ath11k_wow_set_hw_filter(struct ath11k *ar)
 	lockdep_assert_held(&ar->conf_mutex);
 
 	list_for_each_entry(arvif, &ar->arvifs, list) {
+		if (arvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up)
+			continue;
+
 		bitmap = WMI_HW_DATA_FILTER_DROP_NON_ICMPV6_MC |
 			WMI_HW_DATA_FILTER_DROP_NON_ARP_BC;
 		ret = ath11k_wmi_hw_data_filter_cmd(ar, arvif->vdev_id,
@@ -562,6 +680,9 @@ static int ath11k_wow_clear_hw_filter(struct ath11k *ar)
 	lockdep_assert_held(&ar->conf_mutex);
 
 	list_for_each_entry(arvif, &ar->arvifs, list) {
+		if (arvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up)
+			continue;
+
 		ret = ath11k_wmi_hw_data_filter_cmd(ar, arvif->vdev_id, 0, false);
 
 		if (ret) {
@@ -582,7 +703,7 @@ static int ath11k_wow_arp_ns_offload(struct ath11k *ar, bool enable)
 	lockdep_assert_held(&ar->conf_mutex);
 
 	list_for_each_entry(arvif, &ar->arvifs, list) {
-		if (arvif->vdev_type != WMI_VDEV_TYPE_STA)
+		if (arvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up)
 			continue;
 
 		ret = ath11k_wmi_arp_ns_offload(ar, arvif, enable);
@@ -663,6 +784,9 @@ static int ath11k_wow_set_keepalive(struct ath11k *ar,
 	lockdep_assert_held(&ar->conf_mutex);
 
 	list_for_each_entry(arvif, &ar->arvifs, list) {
+		if (arvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up)
+			continue;
+
 		ret = ath11k_mac_vif_set_keepalive(arvif, method, interval);
 		if (ret)
 			return ret;
@@ -671,100 +795,227 @@ static int ath11k_wow_set_keepalive(struct ath11k *ar,
 	return 0;
 }
 
+static u32 ath11k_wow_awake_keepalive(struct ath11k_base *ab)
+{
+	if (ab->hw_rev == ATH11K_HW_QCA6390_HW20)
+		return WMI_STA_KEEPALIVE_INTERVAL_DEFAULT;
+
+	return WMI_STA_KEEPALIVE_INTERVAL_DISABLE;
+}
+
+static void ath11k_wow_schedule_reset(struct ath11k_base *ab)
+{
+	set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	if (!test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags) &&
+	    !READ_ONCE(ab->is_reset) &&
+	    !atomic_read(&ab->reset_count) &&
+	    !work_busy(&ab->reset_work))
+		queue_work(ab->workqueue_aux, &ab->reset_work);
+}
+
 int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan)
 {
 	struct ath11k *ar = hw->priv;
-	int ret;
+	struct ath11k_base *ab = ar->ab;
+	bool psyche_drv = ath11k_psyche_wow_drv(ab);
+	int ret, wakeup_ret;
+
+	if (psyche_drv && !READ_ONCE(ath11k_wow_drv_en))
+		return 1;
 
 	ret = ath11k_mac_wait_tx_complete(ar);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to wait tx complete: %d\n", ret);
-		return ret;
+		ath11k_warn(ab, "failed to wait tx complete: %d\n", ret);
+		return psyche_drv ? -EBUSY : ret;
 	}
 
 	mutex_lock(&ar->conf_mutex);
 
-	ret = ath11k_dp_rx_pktlog_stop(ar->ab, true);
+	if (ar->state == ATH11K_STATE_WEDGED) {
+		ret = 1;
+		goto exit;
+	}
+	if (psyche_drv &&
+	    (ar->state == ATH11K_STATE_RESTARTING ||
+	     ar->state == ATH11K_STATE_RESTARTED ||
+	     READ_ONCE(ab->is_reset) ||
+	     atomic_read(&ab->reset_count) ||
+	     test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
+	     test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags))) {
+		ret = -EBUSY;
+		goto exit;
+	}
+	if (ar->state != ATH11K_STATE_ON) {
+		ret = 1;
+		goto exit;
+	}
+
+	if (psyche_drv) {
+		ath11k_mac_11d_scan_stop(ar);
+		cancel_work_sync(&ab->update_11d_work);
+		cancel_work_sync(&ar->channel_update_work);
+		cancel_work_sync(&ar->regd_update_work);
+	}
+
+	ret = ath11k_dp_rx_pktlog_stop(ab, true);
 	if (ret) {
-		ath11k_warn(ar->ab,
+		ath11k_warn(ab,
 			    "failed to stop dp rx (and timer) pktlog during wow suspend: %d\n",
 			    ret);
 		goto exit;
 	}
 
-	ret =  ath11k_wow_cleanup(ar);
+	ret = ath11k_wow_cleanup(ar);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to clear wow wakeup events: %d\n",
+		ath11k_warn(ab, "failed to clear wow wakeup events: %d\n",
 			    ret);
-		goto exit;
+		goto err_pktlog;
 	}
 
 	ret = ath11k_wow_set_wakeups(ar, wowlan);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to set wow wakeup events: %d\n",
+		ath11k_warn(ab, "failed to set wow wakeup events: %d\n",
 			    ret);
-		goto cleanup;
+		goto err_cleanup;
 	}
 
 	ret = ath11k_wow_protocol_offload(ar, true);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to set wow protocol offload events: %d\n",
+		ath11k_warn(ab, "failed to set wow protocol offload events: %d\n",
 			    ret);
-		goto cleanup;
+		goto err_offload;
 	}
 
 	ret = ath11k_wow_set_hw_filter(ar);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to set hw filter: %d\n",
+		ath11k_warn(ab, "failed to set hw filter: %d\n",
 			    ret);
-		goto cleanup;
+		goto err_hw_filter;
 	}
 
 	ret = ath11k_wow_set_keepalive(ar,
 				       WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
 				       WMI_STA_KEEPALIVE_INTERVAL_DEFAULT);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to enable wow keepalive: %d\n", ret);
-		goto cleanup;
+		ath11k_warn(ab, "failed to enable wow keepalive: %d\n", ret);
+		goto err_keepalive;
 	}
 
-	ret = ath11k_wow_enable(ar->ab);
+	if (psyche_drv)
+		ath11k_pcic_wake_irq_drain(ab);
+
+	/* Arm wakeup_completed before wow_enable so early target wakes are never lost. */
+	reinit_completion(&ab->wow.wakeup_completed);
+
+	ret = ath11k_wow_enable(ab);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to start wow: %d\n", ret);
-		goto cleanup;
+		ath11k_warn(ab, "failed to start wow: %d\n", ret);
+		goto err_keepalive;
 	}
 
-	ret = ath11k_dp_rx_pktlog_stop(ar->ab, false);
+	ret = ath11k_dp_rx_pktlog_stop(ab, false);
 	if (ret) {
-		ath11k_warn(ar->ab,
+		ath11k_warn(ab,
 			    "failed to stop dp rx pktlog during wow suspend: %d\n",
 			    ret);
-		goto cleanup;
+		goto err_wow_wakeup;
 	}
 
-	ath11k_ce_stop_shadow_timers(ar->ab);
-	ath11k_dp_stop_shadow_timers(ar->ab);
+	ath11k_hif_irq_disable(ab);
+	ath11k_hif_ce_irq_disable(ab);
 
-	ath11k_hif_irq_disable(ar->ab);
-	ath11k_hif_ce_irq_disable(ar->ab);
+	if (psyche_drv && completion_done(&ab->wow.wakeup_completed)) {
+		ret = -EBUSY;
+		goto err_hif_suspend;
+	}
 
-	ret = ath11k_hif_suspend(ar->ab);
+	if (psyche_drv && ab->hw_params.single_pdev_only)
+		ath11k_dp_rx_frags_flush_all(ar);
+
+	if (psyche_drv) {
+		ath11k_pcic_ce_wake_irq_arm(ab);
+		cancel_work_sync(&ab->update_11d_work);
+		cancel_work_sync(&ar->channel_update_work);
+		cancel_work_sync(&ar->regd_update_work);
+		if (test_bit(ATH11K_FLAG_WOW_WAKE_SEEN, &ab->dev_flags) ||
+		    test_bit(ATH11K_FLAG_WOW_MSI_WAKE_SEEN, &ab->dev_flags)) {
+			ret = -EBUSY;
+			goto err_hif_suspend;
+		}
+	}
+
+	ar->wow.rx_refill_pending = timer_delete_sync(&ar->dp.rx_refill_retry);
+	timer_delete_sync(&ab->rx_replenish_retry);
+
+	ath11k_ce_stop_shadow_timers(ab);
+	ath11k_dp_stop_shadow_timers(ab);
+
+	ret = ath11k_hif_suspend(ab);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to suspend hif: %d\n", ret);
-		goto wakeup;
+		if (ret != -EBUSY)
+			ath11k_warn(ab, "failed to suspend hif: %d\n", ret);
+		goto err_hif_suspend;
 	}
 
 	goto exit;
 
-wakeup:
-	ath11k_wow_wakeup(ar->ab);
+err_hif_suspend:
+	if (psyche_drv)
+		ath11k_pcic_ce_wake_irq_disarm(ab);
+	if (psyche_drv && ret == -EIO) {
+		ath11k_warn(ab, "hif suspend fatal (%d), scheduling async reset\n", ret);
+		ath11k_wow_schedule_reset(ab);
+		ret = -EBUSY;
+		goto exit;
+	}
+	if (psyche_drv) {
+		local_bh_disable();
+		ath11k_ce_per_engine_service(ab, ATH11K_PCI_CE_WAKE_IRQ);
+		local_bh_enable();
+	}
+	ath11k_hif_ce_irq_enable(ab);
+	ath11k_hif_irq_enable(ab);
+	ath11k_ce_rx_post_buf(ab);
+	if (ar->wow.rx_refill_pending) {
+		ar->wow.rx_refill_pending = false;
+		mod_timer(&ar->dp.rx_refill_retry, jiffies + 1);
+	}
 
-cleanup:
+err_wow_wakeup:
+	wakeup_ret = __ath11k_wow_wakeup(ab, false);
+	if (wakeup_ret) {
+		ath11k_warn(ab, "failed to wake target during suspend unwind: %d\n",
+			    wakeup_ret);
+		if (psyche_drv) {
+			ath11k_wow_schedule_reset(ab);
+			ret = -EBUSY;
+			goto exit;
+		}
+	}
+
+err_keepalive:
+	ath11k_wow_set_keepalive(ar,
+				 WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+				 ath11k_wow_awake_keepalive(ab));
+
+err_hw_filter:
+	ath11k_wow_clear_hw_filter(ar);
+
+err_offload:
+	ath11k_wow_protocol_offload(ar, false);
+
+err_cleanup:
+	ath11k_wow_nlo_cleanup(ar);
 	ath11k_wow_cleanup(ar);
+
+err_pktlog:
+	ath11k_dp_rx_pktlog_start(ab);
 
 exit:
 	mutex_unlock(&ar->conf_mutex);
+	if (psyche_drv && ret == -EBUSY)
+		return -EBUSY;
 	return ret ? 1 : 0;
 }
 
@@ -773,6 +1024,15 @@ void ath11k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)
 	struct ath11k *ar = hw->priv;
 
 	mutex_lock(&ar->conf_mutex);
+	/*
+	 * On Psyche QCA6390, wakeup is owned by 1c00000.pcie (GPIO 81 WAKE# +
+	 * SPI 141 MSI intercept). Keep EP wakeup disabled so Wi-Fi OFF never
+	 * sets PCI_PM_CTRL_PME_ENABLE and breaks L2 + PERST# + GDSC collapse.
+	 */
+	if (ath11k_psyche_wow_drv(ar->ab) && enabled) {
+		mutex_unlock(&ar->conf_mutex);
+		return;
+	}
 	device_set_wakeup_enable(ar->ab->dev, enabled);
 	mutex_unlock(&ar->conf_mutex);
 }
@@ -780,74 +1040,106 @@ void ath11k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)
 int ath11k_wow_op_resume(struct ieee80211_hw *hw)
 {
 	struct ath11k *ar = hw->priv;
+	struct ath11k_base *ab = ar->ab;
+	bool psyche_drv = ath11k_psyche_wow_drv(ab);
 	int ret;
 
 	mutex_lock(&ar->conf_mutex);
 
-	ret = ath11k_hif_resume(ar->ab);
+	ret = ath11k_hif_resume(ab);
+	if (psyche_drv)
+		ath11k_pcic_ce_wake_irq_disarm(ab);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to resume hif: %d\n", ret);
+		ath11k_warn(ab, "failed to resume hif: %d\n", ret);
 		goto exit;
 	}
 
-	ath11k_hif_ce_irq_enable(ar->ab);
-	ath11k_hif_irq_enable(ar->ab);
+	if (psyche_drv) {
+		local_bh_disable();
+		ath11k_ce_per_engine_service(ab, ATH11K_PCI_CE_WAKE_IRQ);
+		local_bh_enable();
+	}
 
-	ret = ath11k_dp_rx_pktlog_start(ar->ab);
+	ath11k_hif_ce_irq_enable(ab);
+	ath11k_hif_irq_enable(ab);
+	ath11k_ce_rx_post_buf(ab);
+	if (ar->wow.rx_refill_pending) {
+		ar->wow.rx_refill_pending = false;
+		mod_timer(&ar->dp.rx_refill_retry, jiffies + 1);
+	}
+
+	ret = ath11k_dp_rx_pktlog_start(ab);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to start rx pktlog from wow: %d\n", ret);
+		ath11k_warn(ab, "failed to start rx pktlog from wow: %d\n", ret);
 		goto exit;
 	}
 
-	ret = ath11k_wow_wakeup(ar->ab);
+	ret = __ath11k_wow_wakeup(ab, false);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to wakeup from wow: %d\n", ret);
+		ath11k_warn(ab, "failed to wakeup from wow: %d\n", ret);
 		goto exit;
 	}
 
 	ret = ath11k_wow_nlo_cleanup(ar);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to cleanup nlo: %d\n", ret);
+		ath11k_warn(ab, "failed to cleanup nlo: %d\n", ret);
 		goto exit;
 	}
 
 	ret = ath11k_wow_clear_hw_filter(ar);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to clear hw filter: %d\n", ret);
+		ath11k_warn(ab, "failed to clear hw filter: %d\n", ret);
 		goto exit;
 	}
 
 	ret = ath11k_wow_protocol_offload(ar, false);
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to clear wow protocol offload events: %d\n",
+		ath11k_warn(ab, "failed to clear wow protocol offload events: %d\n",
 			    ret);
 		goto exit;
 	}
 
 	ret = ath11k_wow_set_keepalive(ar,
 				       WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
-				       WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
+				       ath11k_wow_awake_keepalive(ab));
 	if (ret) {
-		ath11k_warn(ar->ab, "failed to disable wow keepalive: %d\n", ret);
+		ath11k_warn(ab, "failed to restore awake keepalive: %d\n", ret);
 		goto exit;
 	}
 
 exit:
 	if (ret) {
-		switch (ar->state) {
-		case ATH11K_STATE_ON:
-			ar->state = ATH11K_STATE_RESTARTING;
-			ret = 1;
-			break;
-		case ATH11K_STATE_OFF:
-		case ATH11K_STATE_RESTARTING:
-		case ATH11K_STATE_RESTARTED:
-		case ATH11K_STATE_WEDGED:
-		case ATH11K_STATE_FTM:
-			ath11k_warn(ar->ab, "encountered unexpected device state %d on resume, cannot recover\n",
-				    ar->state);
+		if (psyche_drv && ret == -EHOSTDOWN) {
+			ath11k_err(ab, "wow resume RC0 unavailable, wedging radio without BAR0 reset\n");
+			set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+			ar->state = ATH11K_STATE_WEDGED;
 			ret = -EIO;
-			break;
+		} else if (psyche_drv && ar->state == ATH11K_STATE_RESTARTING &&
+			   (READ_ONCE(ab->is_reset) || atomic_read(&ab->reset_count))) {
+			ath11k_warn(ab, "wow resume saw in-progress reset (%d), deferring to recovery\n",
+				    ret);
+			ret = 0;
+		} else if (psyche_drv && ar->state == ATH11K_STATE_ON) {
+			ath11k_warn(ab, "wow resume failed (%d), scheduling async reset\n",
+				    ret);
+			ath11k_wow_schedule_reset(ab);
+			ret = 0;
+		} else {
+			switch (ar->state) {
+			case ATH11K_STATE_ON:
+				ar->state = ATH11K_STATE_RESTARTING;
+				ret = 1;
+				break;
+			case ATH11K_STATE_OFF:
+			case ATH11K_STATE_RESTARTING:
+			case ATH11K_STATE_RESTARTED:
+			case ATH11K_STATE_WEDGED:
+			case ATH11K_STATE_FTM:
+				ath11k_warn(ab, "encountered unexpected device state %d on resume, cannot recover\n",
+					    ar->state);
+				ret = -EIO;
+				break;
+			}
 		}
 	}
 
@@ -857,19 +1149,22 @@ exit:
 
 int ath11k_wow_init(struct ath11k *ar)
 {
+	bool psyche_drv = ath11k_psyche_wow_drv(ar->ab);
+
 	if (!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map))
 		return 0;
 
 	/*
-	 * Stock Android QCA6390 firmware (amss20.bin) advertises WoW but
-	 * times out on WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID (RDDM crash).
-	 * Skip advertising WoWLAN so mac80211 stops wlan0 cleanly and
-	 * ath11k uses ATH11K_PM_DEFAULT power-down/power-up with FW_CACHE.
+	 * Stock Android QCA6390 firmware (amss20.bin) requires DRV_WOW |
+	 * SYSTEM_SUSPEND_WOW (flags=0x30) paired with ADSP pcie_drv + M3_FAST.
+	 * Enable Connected WoW on Psyche; keep non-Psyche QCA6390 on PM_DEFAULT.
 	 */
-	if (ar->ab->hw_rev == ATH11K_HW_QCA6390_HW20)
+	if (ar->ab->hw_rev == ATH11K_HW_QCA6390_HW20 && !psyche_drv)
 		return 0;
 
 	ar->wow.wowlan_support = ath11k_wowlan_support;
+	if (psyche_drv)
+		ar->wow.wowlan_support.flags |= WIPHY_WOWLAN_ANY;
 
 	if (ar->wmi->wmi_ab->wlan_resource_config.rx_decap_mode ==
 	    ATH11K_HW_TXRX_NATIVE_WIFI) {
@@ -886,7 +1181,30 @@ int ath11k_wow_init(struct ath11k *ar)
 	ar->wow.wowlan_support.n_patterns = ar->wow.max_num_patterns;
 	ar->hw->wiphy->wowlan = &ar->wow.wowlan_support;
 
-	device_set_wakeup_capable(ar->ab->dev, true);
+	if (!psyche_drv)
+		device_set_wakeup_capable(ar->ab->dev, true);
 
+	return 0;
+}
+
+int ath11k_wow_set_default_config(struct ath11k *ar)
+{
+	struct wiphy *wiphy = ar->hw->wiphy;
+	struct cfg80211_wowlan *wowlan_cfg;
+
+	if (!ath11k_psyche_wow_drv(ar->ab) || !wiphy->wowlan)
+		return 0;
+
+	wiphy_lock(wiphy);
+	if (!wiphy->wowlan_config) {
+		wowlan_cfg = kzalloc(sizeof(*wowlan_cfg), GFP_KERNEL);
+		if (!wowlan_cfg) {
+			wiphy_unlock(wiphy);
+			return -ENOMEM;
+		}
+		wowlan_cfg->any = true;
+		wiphy->wowlan_config = wowlan_cfg;
+	}
+	wiphy_unlock(wiphy);
 	return 0;
 }

@@ -56,6 +56,12 @@ int dpu_encoder_wait_for_commit_done(struct drm_encoder *drm_encoder);
 
 int dpu_encoder_wait_for_tx_complete(struct drm_encoder *drm_encoder);
 
+struct dpu_encoder_phys;
+int dpu_encoder_phys_cmd_seamless_mode_set(struct dpu_encoder_phys *phys_enc,
+					   const struct drm_display_mode *adj_mode);
+int dpu_encoder_seamless_mode_set(struct drm_encoder *drm_enc,
+				  const struct drm_display_mode *adj_mode);
+
 enum dpu_intf_mode dpu_encoder_get_intf_mode(struct drm_encoder *encoder);
 
 void dpu_encoder_virt_runtime_resume(struct drm_encoder *encoder);

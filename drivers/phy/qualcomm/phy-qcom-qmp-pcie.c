@@ -4735,7 +4735,7 @@ int psyche_qmp_drv_clocks(struct phy *phy, struct clk_bulk_data *out);
 /* Called only by the built-in RC during noirq with the PHY still powered. */
 int psyche_qmp_drv_clocks(struct phy *phy, struct clk_bulk_data *out)
 {
-	static const char * const ids[] = { "aux", "cfg_ahb" };
+	static const char * const ids[] = { "cfg_ahb" };
 	struct qmp_pcie *qmp;
 	unsigned int i, j, count = 0;
 
@@ -4743,12 +4743,19 @@ int psyche_qmp_drv_clocks(struct phy *phy, struct clk_bulk_data *out)
 		return -EINVAL;
 
 	qmp = phy_get_drvdata(phy);
-	if (strcmp(dev_name(qmp->dev), "1c16000.phy") ||
-	    !of_device_is_compatible(qmp->dev->of_node, "qcom,sm8250-qmp-modem-pcie-phy") ||
+	if (!((!strcmp(dev_name(qmp->dev), "1c06000.phy") &&
+	       of_device_is_compatible(qmp->dev->of_node,
+				       "qcom,sm8250-qmp-gen3x1-pcie-phy")) ||
+	      (!strcmp(dev_name(qmp->dev), "1c16000.phy") &&
+	       of_device_is_compatible(qmp->dev->of_node,
+				       "qcom,sm8250-qmp-modem-pcie-phy"))) ||
 	    !qmp->pipe_clks[0].clk)
 		return -ENODEV;
 
-	/* SM8250 calls the shared PHY_AUX input "aux". Keep MDM_CLKREF and REFGEN on. */
+	/*
+	 * Keep CLKREF, REFGEN and PHY AUX on. RC0 and RC2 share the unvoted
+	 * PHY AUX CBCR (0x6f004). Only the per-RC host AUX is APCS-voted.
+	 */
 	for (i = 0; i < ARRAY_SIZE(ids); i++) {
 		for (j = 0; j < ARRAY_SIZE(qmp_pciephy_clk_l); j++)
 			if (!strcmp(qmp->clks[j].id, ids[i]))

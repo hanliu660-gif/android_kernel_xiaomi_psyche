@@ -305,11 +305,11 @@ struct qcom_pcie {
 	struct pci_ops *wifi_root_ops;
 	struct pci_ops *wifi_child_ops;
 	struct gpio_desc *wake_gpio;
+	int wake_irq;
 	bool wake_registered;
+	bool wake_irq_armed;
 	bool use_pm_opp;
-#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
 	bool mission_quiesced;
-#endif
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -1833,7 +1833,7 @@ static int qcom_pcie_parse_legacy_binding(struct qcom_pcie *pcie)
 	return 0;
 }
 
-static bool psyche_pcie_async_pm = true;
+static bool psyche_pcie_async_pm;
 module_param(psyche_pcie_async_pm, bool, 0644);
 MODULE_PARM_DESC(psyche_pcie_async_pm, "Allow async Psyche RC PM at the next prepare");
 
@@ -1866,6 +1866,42 @@ static void psyche_wake_release(void *data)
 
 	dev_pm_clear_wake_irq(dev);
 	device_init_wakeup(dev, false);
+}
+
+static void psyche_pcie0_wake_release(void *data)
+{
+	device_init_wakeup(data, false);
+}
+
+static irqreturn_t psyche_pcie0_wake_isr(int irq, void *data)
+{
+	pm_wakeup_dev_event(data, 0, true);
+	return IRQ_HANDLED;
+}
+
+static int psyche_pcie0_wake_setup(struct qcom_pcie *pcie, int irq)
+{
+	struct device *dev = pcie->pci->dev;
+	int ret;
+
+	ret = device_init_wakeup(dev, true);
+	if (ret) {
+		device_init_wakeup(dev, false);
+		return ret;
+	}
+	ret = devm_add_action_or_reset(dev, psyche_pcie0_wake_release, dev);
+	if (ret)
+		return ret;
+	ret = devm_request_irq(dev, irq, psyche_pcie0_wake_isr,
+			       IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN,
+			       "1c00000.pcie:wakeup", dev);
+	if (ret) {
+		devm_release_action(dev, psyche_pcie0_wake_release, dev);
+		return ret;
+	}
+	pcie->wake_irq = irq;
+	pcie->wake_registered = true;
+	return 0;
 }
 
 static int psyche_wake_setup(struct qcom_pcie *pcie, int irq)
@@ -2074,6 +2110,12 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 			if (of_machine_is_compatible("xiaomi,psyche") &&
 			    !strcmp(dev_name(dev), "1c10000.pcie")) {
 				ret = wake_irq > 0 ? psyche_wake_setup(pcie, wake_irq) :
+					(wake_irq ?: -EINVAL);
+				if (ret)
+					dev_err(dev, "WAKE# setup failed: %d\n", ret);
+			} else if (of_machine_is_compatible("xiaomi,psyche") &&
+				   !strcmp(dev_name(dev), "1c00000.pcie")) {
+				ret = wake_irq > 0 ? psyche_pcie0_wake_setup(pcie, wake_irq) :
 					(wake_irq ?: -EINVAL);
 				if (ret)
 					dev_err(dev, "WAKE# setup failed: %d\n", ret);
@@ -2363,19 +2405,27 @@ static int psyche_wifi_suspend(struct qcom_pcie *pcie)
 /* Private built-in interface. These are borrowed votes, not new consumers. */
 int psyche_qmp_drv_clocks(struct phy *phy, struct clk_bulk_data *out);
 
-#define PSYCHE_DRV_RC		2
 #define PSYCHE_DRV_SUSPEND	0xc0000000
 #define PSYCHE_DRV_RESUME	0xc0000001
-#define PSYCHE_DRV_TIMEOUT_MS	100
+#define PSYCHE_DRV_RC0_TMO_MS	10
+#define PSYCHE_DRV_RC2_TMO_MS	100
 
-static unsigned int psyche_drv_mode = 3;
+static unsigned int psyche_drv_mode = 2;
 module_param(psyche_drv_mode, uint, 0644);
 MODULE_PARM_DESC(psyche_drv_mode, "PCIe2 DRV: 0 off, 1 handshake, 2 gate, 3 gate at Gen1");
+
+static unsigned int psyche_drv_rc0_mode = 2;
+module_param(psyche_drv_rc0_mode, uint, 0644);
+MODULE_PARM_DESC(psyche_drv_rc0_mode, "PCIe0 DRV: 0 off, 1 handshake, 2 gate");
+
+static unsigned int psyche_drv_rc0_l1_wait_ms = 20;
+module_param(psyche_drv_rc0_l1_wait_ms, uint, 0644);
+MODULE_PARM_DESC(psyche_drv_rc0_l1_wait_ms, "PCIe0 DRV L1 idle timeout (5-200 ms)");
 
 static bool psyche_drv_msi_wake = true;
 module_param(psyche_drv_msi_wake, bool, 0644);
 MODULE_PARM_DESC(psyche_drv_msi_wake,
-		 "PCIe2 DRV: intercept MSI parent IRQs for hard wake without DBI access");
+		 "PCIe DRV: intercept MSI parent IRQs for hard wake without DBI access");
 
 struct psyche_drv_hdr {
 	__le32 version;
@@ -2396,34 +2446,151 @@ struct psyche_drv_ack {
 static_assert(sizeof(struct psyche_drv_req) == 40);
 static_assert(sizeof(struct psyche_drv_ack) == 28);
 
-/* One fixed RC. PM serializes transactions. GLINK RX can run in hard IRQ. */
+enum psyche_drv_slot {
+	PSYCHE_DRV_SLOT_RC0 = 0,
+	PSYCHE_DRV_SLOT_RC2 = 1,
+	PSYCHE_DRV_NUM_SLOTS = 2,
+};
+
+struct psyche_drv_rc_cfg {
+	u32 rc_id;
+	const char *dev_name;
+	const char *ep_bdf;
+	u16 ep_vendor;
+	u16 ep_device;
+	u8 max_lanes;
+	u32 timeout_ms;
+	bool allow_scale;
+	bool require_fast_m3;
+};
+
+static const struct psyche_drv_rc_cfg psyche_drv_cfgs[PSYCHE_DRV_NUM_SLOTS] = {
+	[PSYCHE_DRV_SLOT_RC0] = {
+		.rc_id = 0,
+		.dev_name = "1c00000.pcie",
+		.ep_bdf = "0000:01:00.0",
+		.ep_vendor = PCI_VENDOR_ID_QCOM,
+		.ep_device = 0x1101,
+		.max_lanes = 1,
+		.timeout_ms = PSYCHE_DRV_RC0_TMO_MS,
+		.allow_scale = false,
+		.require_fast_m3 = true,
+	},
+	[PSYCHE_DRV_SLOT_RC2] = {
+		.rc_id = 2,
+		.dev_name = "1c10000.pcie",
+		.ep_bdf = "0002:01:00.0",
+		.ep_vendor = PCI_VENDOR_ID_QCOM,
+		.ep_device = 0x0306,
+		.max_lanes = 2,
+		.timeout_ms = PSYCHE_DRV_RC2_TMO_MS,
+		.allow_scale = true,
+		.require_fast_m3 = false,
+	},
+};
+
+/*
+ * Shared ADSP pcie_drv RPMSG bus. GLINK RX can run in hard IRQ.
+ * drv_tx_lock serializes full RPC transactions across async RC0/RC2 PM
+ * (never acquired by psyche_drv_remove() so teardown cannot deadlock on ACK).
+ */
+static DEFINE_MUTEX(drv_tx_lock);
 static DEFINE_MUTEX(drv_bind_lock);
 static DEFINE_SPINLOCK(drv_rx_lock);
-static DEFINE_RAW_SPINLOCK(drv_msi_lock);
-static DECLARE_COMPLETION(drv_done);
+static atomic_t drv_msi_armed_cnt = ATOMIC_INIT(0);
+
 static struct {
 	struct rpmsg_device *rpdev;
-	unsigned int epoch, session;
-	u16 next, expected;
+	unsigned int epoch;
+	u16 next;
+} drv_bus;
+
+struct psyche_drv_rc {
+	const struct psyche_drv_rc_cfg *cfg;
+	struct completion done;
+	unsigned int session;
+	u16 expected;
 	bool waiting, armed;
 	int result;
 
-	/* Protected by drv_msi_lock and parent disable_irq synchronization. */
+	/* Protected by msi_lock and parent disable_irq synchronization. */
+	raw_spinlock_t msi_lock;
 	struct dw_pcie_rp *msi_pp;
 	bool msi_armed, msi_wake_mode, msi_intercept, msi_woke;
 	u32 msi_masked_mask;
 
-	/* Only accessed by PCIe2 system PM, including suspend unwind. */
+	/* Only accessed by this RC's system PM, including suspend unwind. */
 	bool active, gated, scaled, unowned, timer_saved, ops_guarded;
 	bool fast_m3, saved_wake_set;
 	u16 speed, width, target;
-	u32 timer, debug;
+	u32 timer, debug, ltssm;
 	int num_clocks;
 	struct clk_bulk_data clocks[10];
 	struct pci_bus *bus;
 	struct pci_ops *root_ops, *child_ops;
 	u32 bw;
-} drv2;
+};
+
+static struct psyche_drv_rc drv_rc[PSYCHE_DRV_NUM_SLOTS] = {
+	[PSYCHE_DRV_SLOT_RC0] = {
+		.cfg = &psyche_drv_cfgs[PSYCHE_DRV_SLOT_RC0],
+		.done = COMPLETION_INITIALIZER(drv_rc[PSYCHE_DRV_SLOT_RC0].done),
+		.msi_lock = __RAW_SPIN_LOCK_UNLOCKED(drv_rc[PSYCHE_DRV_SLOT_RC0].msi_lock),
+	},
+	[PSYCHE_DRV_SLOT_RC2] = {
+		.cfg = &psyche_drv_cfgs[PSYCHE_DRV_SLOT_RC2],
+		.done = COMPLETION_INITIALIZER(drv_rc[PSYCHE_DRV_SLOT_RC2].done),
+		.msi_lock = __RAW_SPIN_LOCK_UNLOCKED(drv_rc[PSYCHE_DRV_SLOT_RC2].msi_lock),
+	},
+};
+
+static struct psyche_drv_rc *psyche_drv_rc_for_pcie(struct qcom_pcie *pcie)
+{
+	const char *name;
+	int i;
+
+	if (!pcie || !pcie->pci || !pcie->pci->dev)
+		return NULL;
+	name = dev_name(pcie->pci->dev);
+	for (i = 0; i < PSYCHE_DRV_NUM_SLOTS; i++) {
+		if (!strcmp(name, drv_rc[i].cfg->dev_name))
+			return &drv_rc[i];
+	}
+	return NULL;
+}
+
+static struct psyche_drv_rc *psyche_drv_rc_by_id(u32 rc_id)
+{
+	int i;
+
+	for (i = 0; i < PSYCHE_DRV_NUM_SLOTS; i++) {
+		if (drv_rc[i].cfg->rc_id == rc_id)
+			return &drv_rc[i];
+	}
+	return NULL;
+}
+
+static unsigned int psyche_drv_get_mode(const struct psyche_drv_rc *rc)
+{
+	unsigned int mode;
+
+	if (rc->cfg->rc_id == 0)
+		mode = READ_ONCE(psyche_drv_rc0_mode);
+	else
+		mode = READ_ONCE(psyche_drv_mode);
+
+	if (mode > (rc->cfg->allow_scale ? 3 : 2))
+		return 0;
+	return mode;
+}
+
+static void psyche_drv_disable_mode(const struct psyche_drv_rc *rc)
+{
+	if (rc->cfg->rc_id == 0)
+		WRITE_ONCE(psyche_drv_rc0_mode, 0);
+	else
+		WRITE_ONCE(psyche_drv_mode, 0);
+}
 
 static void psyche_drv_msi_setup(struct qcom_pcie *pcie)
 {
@@ -2442,68 +2609,98 @@ static void psyche_drv_msi_setup(struct qcom_pcie *pcie)
 	}
 }
 
-static void psyche_drv_msi_release(void)
+static void psyche_drv_msi_release(struct qcom_pcie *pcie)
 {
+	struct psyche_drv_rc *rc = psyche_drv_rc_for_pcie(pcie);
 	unsigned long flags;
 
-	raw_spin_lock_irqsave(&drv_msi_lock, flags);
-	/* Pairs with smp_load_acquire() in psyche_pcie2_msi_intercept(). */
-	smp_store_release(&drv2.msi_intercept, false);
-	WRITE_ONCE(drv2.msi_pp, NULL);
-	raw_spin_unlock_irqrestore(&drv_msi_lock, flags);
+	if (!rc)
+		return;
+
+	raw_spin_lock_irqsave(&rc->msi_lock, flags);
+	if (rc->msi_intercept) {
+		/* Pairs with smp_load_acquire() in psyche_pcie_msi_intercept(). */
+		smp_store_release(&rc->msi_intercept, false);
+		atomic_dec_return_release(&drv_msi_armed_cnt);
+	}
+	WRITE_ONCE(rc->msi_pp, NULL);
+	raw_spin_unlock_irqrestore(&rc->msi_lock, flags);
 }
 
-bool psyche_pcie2_msi_intercept(struct dw_pcie_rp *pp, unsigned int irq)
+bool psyche_pcie_msi_intercept(struct dw_pcie_rp *pp, unsigned int irq)
 {
 	unsigned int ctrl, num_ctrls;
 	unsigned long flags;
-	bool intercepted = false;
+	bool intercepted = false, first = false;
+	int i;
 
-	/* Pairs with smp_store_release() in psyche_drv_msi_arm(). */
-	if (likely(!smp_load_acquire(&drv2.msi_intercept) ||
-		   READ_ONCE(drv2.msi_pp) != pp))
+	if (likely(!atomic_read_acquire(&drv_msi_armed_cnt)))
 		return false;
 
-	raw_spin_lock_irqsave(&drv_msi_lock, flags);
-	if (drv2.msi_intercept && drv2.msi_pp == pp) {
-		intercepted = true;
-		num_ctrls = min_t(unsigned int,
-				  pp->num_vectors / MAX_MSI_IRQS_PER_CTRL,
-				  MAX_MSI_CTRLS);
-		for (ctrl = 0; ctrl < num_ctrls; ctrl++) {
-			if (pp->msi_irq[ctrl] == (int)irq) {
-				if (!(drv2.msi_masked_mask & BIT(ctrl))) {
-					drv2.msi_masked_mask |= BIT(ctrl);
-					/*
-					 * IRQ_DISABLE_UNLAZY is set on PCIe2's
-					 * GICv3 parent SPIs, so this writes
-					 * GICD_ICENABLER + RWP wait before EOI,
-					 * preventing a level-high IRQ storm.
-					 */
-					disable_irq_nosync(irq);
-				}
-				break;
-			}
-		}
-		WRITE_ONCE(drv2.msi_woke, true);
-	}
-	raw_spin_unlock_irqrestore(&drv_msi_lock, flags);
+	for (i = 0; i < PSYCHE_DRV_NUM_SLOTS; i++) {
+		struct psyche_drv_rc *rc = &drv_rc[i];
 
-	if (intercepted) {
+		/* Pairs with smp_store_release() in psyche_drv_msi_arm(). */
+		if (!smp_load_acquire(&rc->msi_intercept) ||
+		    READ_ONCE(rc->msi_pp) != pp)
+			continue;
+
+		raw_spin_lock_irqsave(&rc->msi_lock, flags);
+		if (rc->msi_intercept && rc->msi_pp == pp) {
+			intercepted = true;
+			num_ctrls = min_t(unsigned int,
+					  pp->num_vectors / MAX_MSI_IRQS_PER_CTRL,
+					  MAX_MSI_CTRLS);
+			for (ctrl = 0; ctrl < num_ctrls; ctrl++) {
+				if (pp->msi_irq[ctrl] == (int)irq) {
+					if (!(rc->msi_masked_mask & BIT(ctrl))) {
+						rc->msi_masked_mask |= BIT(ctrl);
+						/*
+						 * IRQ_DISABLE_UNLAZY is set on
+						 * GICv3 parent SPIs, so this
+						 * writes GICD_ICENABLER + RWP
+						 * wait before EOI, preventing a
+						 * level-high IRQ storm.
+						 */
+						disable_irq_nosync(irq);
+					}
+					break;
+				}
+			}
+			first = !rc->msi_woke;
+			WRITE_ONCE(rc->msi_woke, true);
+		}
+		raw_spin_unlock_irqrestore(&rc->msi_lock, flags);
+		if (intercepted)
+			break;
+	}
+
+	if (first) {
 		struct device *dev = to_dw_pcie_from_pp(pp)->dev;
 
-		pm_wakeup_dev_event(dev, 0, true);
-		if (!device_may_wakeup(dev))
+		pm_wakeup_dev_event(dev, 0, false);
+		if (irq)
+			pm_system_irq_wakeup(irq);
+		else
 			pm_system_wakeup();
 	}
 	return intercepted;
 }
 
-static void psyche_drv_status(bool *active, bool *gated, bool *unowned)
+static void psyche_drv_status(struct qcom_pcie *pcie, bool *active,
+			      bool *gated, bool *unowned)
 {
-	*active = READ_ONCE(drv2.active);
-	*gated = READ_ONCE(drv2.gated);
-	*unowned = READ_ONCE(drv2.unowned);
+	struct psyche_drv_rc *rc = psyche_drv_rc_for_pcie(pcie);
+
+	if (!rc) {
+		*active = false;
+		*gated = false;
+		*unowned = false;
+		return;
+	}
+	*active = READ_ONCE(rc->active);
+	*gated = READ_ONCE(rc->gated);
+	*unowned = READ_ONCE(rc->unowned);
 }
 
 static int psyche_drv_rx(struct rpmsg_device *rpdev, void *data, int len,
@@ -2512,26 +2709,33 @@ static int psyche_drv_rx(struct rpmsg_device *rpdev, void *data, int len,
 	struct psyche_drv_ack ack;
 	unsigned long flags;
 	bool match;
-	u32 status;
+	u32 status, rc_id;
 	u16 reply;
 
-	if (READ_ONCE(drv2.rpdev) != rpdev)
+	if (READ_ONCE(drv_bus.rpdev) != rpdev)
 		return 0;
 
 	while (len >= (int)sizeof(ack)) {
+		struct psyche_drv_rc *rc;
+
 		memcpy(&ack, data, sizeof(ack));
 		data += sizeof(ack);
 		len -= sizeof(ack);
 		reply = le16_to_cpu(ack.hdr.reply);
 		status = le32_to_cpu(ack.status);
+		rc_id = le32_to_cpu(ack.hdr.rc);
+		rc = psyche_drv_rc_by_id(rc_id);
+
 		spin_lock_irqsave(&drv_rx_lock, flags);
-		match = drv2.rpdev == rpdev && drv2.waiting && reply == drv2.expected &&
-			ack.hdr.version == cpu_to_le32(1) && ack.hdr.cmd == cpu_to_le16(10) &&
-			ack.hdr.len == cpu_to_le16(4) && ack.hdr.rc == cpu_to_le32(PSYCHE_DRV_RC);
+		match = rc && drv_bus.rpdev == rpdev && rc->waiting &&
+			reply == rc->expected &&
+			ack.hdr.version == cpu_to_le32(1) &&
+			ack.hdr.cmd == cpu_to_le16(10) &&
+			ack.hdr.len == cpu_to_le16(4);
 		if (match) {
-			drv2.result = status ? -EREMOTEIO : 0;
-			drv2.waiting = false;
-			complete(&drv_done);
+			rc->result = status ? -EREMOTEIO : 0;
+			rc->waiting = false;
+			complete(&rc->done);
 		}
 		spin_unlock_irqrestore(&drv_rx_lock, flags);
 		if (!match || status)
@@ -2540,7 +2744,7 @@ static int psyche_drv_rx(struct rpmsg_device *rpdev, void *data, int len,
 					     le32_to_cpu(ack.hdr.version), le16_to_cpu(ack.hdr.cmd),
 					     le16_to_cpu(ack.hdr.seq), reply,
 					     le16_to_cpu(ack.hdr.len),
-					     le32_to_cpu(ack.hdr.rc), status);
+					     rc_id, status);
 	}
 	if (len)
 		dev_warn_ratelimited(&rpdev->dev, "DRV trailing bytes=%d\n", len);
@@ -2556,12 +2760,12 @@ static int psyche_drv_probe(struct rpmsg_device *rpdev)
 		return 0;
 
 	mutex_lock(&drv_bind_lock);
-	if (!drv2.rpdev) {
+	if (!drv_bus.rpdev) {
 		spin_lock_irq(&drv_rx_lock);
-		WRITE_ONCE(drv2.epoch, drv2.epoch + 1);
-		WRITE_ONCE(drv2.rpdev, rpdev);
+		WRITE_ONCE(drv_bus.epoch, drv_bus.epoch + 1);
+		WRITE_ONCE(drv_bus.rpdev, rpdev);
 		spin_unlock_irq(&drv_rx_lock);
-		dev_info(&rpdev->dev, "PCIe2 DRV bound on %s\n", label);
+		dev_info(&rpdev->dev, "PCIe DRV bound on %s\n", label);
 	}
 	mutex_unlock(&drv_bind_lock);
 	return 0;
@@ -2570,17 +2774,22 @@ static int psyche_drv_probe(struct rpmsg_device *rpdev)
 static void psyche_drv_remove(struct rpmsg_device *rpdev)
 {
 	bool wake = false;
+	int i;
 
 	mutex_lock(&drv_bind_lock);
 	spin_lock_irq(&drv_rx_lock);
-	if (drv2.rpdev == rpdev) {
-		WRITE_ONCE(drv2.rpdev, NULL);
-		WRITE_ONCE(drv2.epoch, drv2.epoch + 1);
-		wake = drv2.armed;
-		if (drv2.waiting) {
-			drv2.waiting = false;
-			drv2.result = -ENODEV;
-			complete(&drv_done);
+	if (drv_bus.rpdev == rpdev) {
+		WRITE_ONCE(drv_bus.rpdev, NULL);
+		WRITE_ONCE(drv_bus.epoch, drv_bus.epoch + 1);
+		for (i = 0; i < PSYCHE_DRV_NUM_SLOTS; i++) {
+			struct psyche_drv_rc *rc = &drv_rc[i];
+
+			wake |= rc->armed;
+			if (rc->waiting) {
+				rc->waiting = false;
+				rc->result = -ENODEV;
+				complete(&rc->done);
+			}
 		}
 	}
 	spin_unlock_irq(&drv_rx_lock);
@@ -2610,15 +2819,22 @@ static int __init psyche_drv_init(void)
 }
 late_initcall(psyche_drv_init);
 
-static int psyche_drv_send(bool suspend, u32 timeout_ms, bool *sent)
+static enum psyche_pcie_link_state psyche_pcie_rc_link_state(struct qcom_pcie *pcie);
+
+static bool psyche_drv_handoff_valid(struct psyche_drv_rc *rc, struct qcom_pcie *pcie,
+				     unsigned int mode);
+
+static int psyche_drv_send(struct psyche_drv_rc *rc, struct qcom_pcie *pcie,
+			   unsigned int mode, u32 timeout_ms, bool *sent)
 {
+	bool suspend = mode != 0;
 	struct psyche_drv_req req = {
 		.hdr.version = cpu_to_le32(1),
 		.hdr.cmd = cpu_to_le16(12),
 		.hdr.len = cpu_to_le16(16),
-		.hdr.rc = cpu_to_le32(PSYCHE_DRV_RC),
+		.hdr.rc = cpu_to_le32(rc->cfg->rc_id),
 		.op = cpu_to_le32(suspend ? PSYCHE_DRV_SUSPEND : PSYCHE_DRV_RESUME),
-		.rc = cpu_to_le32(PSYCHE_DRV_RC),
+		.rc = cpu_to_le32(rc->cfg->rc_id),
 		.timeout_ms = cpu_to_le32(suspend ? timeout_ms : 0),
 	};
 	bool req_sent;
@@ -2627,38 +2843,44 @@ static int psyche_drv_send(bool suspend, u32 timeout_ms, bool *sent)
 	if (sent)
 		*sent = false;
 
+	guard(mutex)(&drv_tx_lock);
+
+	/* The other RC may have held the transport for an entire ACK timeout. */
+	if (suspend && !psyche_drv_handoff_valid(rc, pcie, mode))
+		return -ECANCELED;
+
 	/* Pin the endpoint through trysend only. Never block remove on an ACK. */
 	mutex_lock(&drv_bind_lock);
-	if (!drv2.rpdev || (!suspend && drv2.session != drv2.epoch)) {
+	if (!drv_bus.rpdev || (!suspend && rc->session != drv_bus.epoch)) {
 		mutex_unlock(&drv_bind_lock);
 		return -ENOTCONN;
 	}
 	spin_lock_irq(&drv_rx_lock);
-	drv2.session = drv2.epoch;
-	drv2.armed = true;
-	drv2.expected = drv2.next++;
-	if (drv2.next == U16_MAX)
-		drv2.next = 0;
-	req.hdr.seq = cpu_to_le16(drv2.expected);
-	reinit_completion(&drv_done);
-	drv2.waiting = true;
-	drv2.result = -ETIMEDOUT;
+	rc->session = drv_bus.epoch;
+	rc->armed = true;
+	rc->expected = drv_bus.next++;
+	if (drv_bus.next == U16_MAX)
+		drv_bus.next = 0;
+	req.hdr.seq = cpu_to_le16(rc->expected);
+	reinit_completion(&rc->done);
+	rc->waiting = true;
+	rc->result = -ETIMEDOUT;
 	spin_unlock_irq(&drv_rx_lock);
-	ret = rpmsg_trysend(drv2.rpdev->ept, &req, sizeof(req));
+	ret = rpmsg_trysend(drv_bus.rpdev->ept, &req, sizeof(req));
 	mutex_unlock(&drv_bind_lock);
 	req_sent = !ret;
 	if (sent)
 		*sent = req_sent;
 	if (req_sent)
-		wait_for_completion_timeout(&drv_done, msecs_to_jiffies(250));
+		wait_for_completion_timeout(&rc->done, msecs_to_jiffies(250));
 
 	spin_lock_irq(&drv_rx_lock);
 	if (req_sent)
-		ret = drv2.session == drv2.epoch ? drv2.result : -ENODEV;
-	drv2.waiting = false;
+		ret = rc->session == drv_bus.epoch ? rc->result : -ENODEV;
+	rc->waiting = false;
 	if ((!suspend && ret != -EBUSY && ret != -EAGAIN) ||
 	    (suspend && (!req_sent || ret == -EREMOTEIO)))
-		drv2.armed = false;
+		rc->armed = false;
 	spin_unlock_irq(&drv_rx_lock);
 	return ret;
 }
@@ -2671,7 +2893,16 @@ static bool psyche_drv_l12(struct pci_dev *pdev)
 	       ctl != U32_MAX && (ctl & PCI_L1SS_CTL1_ASPM_L1_2);
 }
 
-static struct mhi_controller *psyche_drv_find_mhi(struct qcom_pcie *pcie,
+static int psyche_match_mhi_cntrl(struct device *dev, const void *data)
+{
+	if (!dev->bus || strcmp(dev->bus->name, "mhi"))
+		return 0;
+	return container_of(dev, struct mhi_device, dev)->dev_type ==
+	       MHI_DEVICE_CONTROLLER;
+}
+
+static struct mhi_controller *psyche_drv_find_mhi(struct psyche_drv_rc *rc,
+						  struct qcom_pcie *pcie,
 						  struct device **mhi_out)
 {
 	struct pci_bus *root = pcie->pci->pp.bridge->bus;
@@ -2683,16 +2914,15 @@ static struct mhi_controller *psyche_drv_find_mhi(struct qcom_pcie *pcie,
 	rp = pci_get_slot(root, PCI_DEVFN(0, 0));
 	ep = rp && rp->subordinate ?
 	     pci_get_slot(rp->subordinate, PCI_DEVFN(0, 0)) : NULL;
-	if (!ep || strcmp(pci_name(ep), "0002:01:00.0") ||
-	    ep->vendor != PCI_VENDOR_ID_QCOM || ep->device != 0x0306)
+	if (!ep || strcmp(pci_name(ep), rc->cfg->ep_bdf) ||
+	    ep->vendor != rc->cfg->ep_vendor ||
+	    ep->device != rc->cfg->ep_device)
 		goto out;
 
-	mhi = device_find_child_by_name(&ep->dev, "mhi0");
-	if (mhi && mhi->bus && !strcmp(mhi->bus->name, "mhi")) {
+	mhi = device_find_child(&ep->dev, NULL, psyche_match_mhi_cntrl);
+	if (mhi) {
 		c = container_of(mhi, struct mhi_device, dev)->mhi_cntrl;
 		*mhi_out = mhi;
-	} else {
-		put_device(mhi);
 	}
 out:
 	pci_dev_put(ep);
@@ -2700,13 +2930,14 @@ out:
 	return c;
 }
 
-static bool psyche_drv_fast_recheck(struct qcom_pcie *pcie)
+static bool psyche_drv_fast_recheck(struct psyche_drv_rc *rc,
+				    struct qcom_pcie *pcie)
 {
 	struct device *mhi = NULL;
 	struct mhi_controller *c;
 	struct psyche_fast_contract fc;
 
-	c = psyche_drv_find_mhi(pcie, &mhi);
+	c = psyche_drv_find_mhi(rc, pcie, &mhi);
 	if (!c)
 		return false;
 	psyche_mhi_fast_query(c, &fc);
@@ -2714,7 +2945,34 @@ static bool psyche_drv_fast_recheck(struct qcom_pcie *pcie)
 	return fc.fast_active && fc.ready;
 }
 
-static bool psyche_drv_ready(struct qcom_pcie *pcie, bool *is_fast)
+static bool psyche_drv_handoff_valid(struct psyche_drv_rc *rc, struct qcom_pcie *pcie,
+				     unsigned int mode)
+{
+	struct mhi_controller *c;
+	struct device *mhi = NULL;
+	bool ready;
+
+	if (gpiod_get_raw_value(pcie->wake_gpio) != 1 || pm_wakeup_pending() ||
+	    READ_ONCE(rc->msi_woke) || psyche_pcie_rc_link_state(pcie) != PSYCHE_PCIE_LINK_UP)
+		return false;
+
+	if (mode >= 2) {
+		rc->ltssm = readl(pcie->parf + PARF_LTSSM) & 0x3f;
+		if (rc->ltssm != 0x14)
+			return false;
+	}
+
+	if (rc->fast_m3)
+		return psyche_drv_fast_recheck(rc, pcie);
+
+	c = psyche_drv_find_mhi(rc, pcie, &mhi);
+	ready = c && READ_ONCE(c->dev_state) == MHI_STATE_M3;
+	put_device(mhi);
+	return ready;
+}
+
+static bool psyche_drv_ready(struct psyche_drv_rc *rc, struct qcom_pcie *pcie,
+			     bool *is_fast)
 {
 	struct pci_bus *root = pcie->pci->pp.bridge->bus;
 	struct pci_dev *rp, *ep;
@@ -2727,17 +2985,18 @@ static bool psyche_drv_ready(struct qcom_pcie *pcie, bool *is_fast)
 
 	if (is_fast)
 		*is_fast = false;
-	drv2.fast_m3 = false;
+	rc->fast_m3 = false;
 
 	rp = pci_get_slot(root, PCI_DEVFN(0, 0));
 	ep = rp && rp->subordinate ? pci_get_slot(rp->subordinate, PCI_DEVFN(0, 0)) : NULL;
-	if (!ep || strcmp(pci_name(ep), "0002:01:00.0") ||
-	    ep->vendor != PCI_VENDOR_ID_QCOM || ep->device != 0x0306)
+	if (!ep || strcmp(pci_name(ep), rc->cfg->ep_bdf) ||
+	    ep->vendor != rc->cfg->ep_vendor ||
+	    ep->device != rc->cfg->ep_device)
 		goto out;
 
-	mhi = device_find_child_by_name(&ep->dev, "mhi0");
-	if (!mhi || !mhi->bus || strcmp(mhi->bus->name, "mhi"))
-		goto put_mhi;
+	mhi = device_find_child(&ep->dev, NULL, psyche_match_mhi_cntrl);
+	if (!mhi)
+		goto out;
 	c = container_of(mhi, struct mhi_device, dev)->mhi_cntrl;
 	psyche_mhi_fast_query(c, &fc);
 	if (is_fast)
@@ -2753,26 +3012,27 @@ static bool psyche_drv_ready(struct qcom_pcie *pcie, bool *is_fast)
 
 	speed = FIELD_GET(PCI_EXP_LNKSTA_CLS, link);
 	width = FIELD_GET(PCI_EXP_LNKSTA_NLW, link);
-	if (!speed || speed > 3 || !width || width > 2)
+	if (!speed || speed > 3 || !width || width > rc->cfg->max_lanes)
 		goto put_mhi;
 
 	if (fc.fast_active) {
 		if (!fc.ready || !pcie->pci->pp.has_msi_ctrl ||
 		    pcie->pci->pp.msi_irq[0] <= 0)
 			goto put_mhi;
-		drv2.fast_m3 = true;
-		drv2.saved_wake_set = fc.saved_wake_set;
+		rc->fast_m3 = true;
+		rc->saved_wake_set = fc.saved_wake_set;
 	} else {
-		if (READ_ONCE(c->dev_state) != MHI_STATE_M3)
+		if (rc->cfg->require_fast_m3 ||
+		    READ_ONCE(c->dev_state) != MHI_STATE_M3)
 			goto put_mhi;
-		drv2.fast_m3 = false;
-		drv2.saved_wake_set = READ_ONCE(c->wake_set);
+		rc->fast_m3 = false;
+		rc->saved_wake_set = READ_ONCE(c->wake_set);
 	}
 
-	drv2.bus = ep->bus;
-	drv2.speed = speed;
-	drv2.width = width;
-	drv2.bw = width * QCOM_PCIE_LINK_SPEED_TO_BW(speed);
+	rc->bus = ep->bus;
+	rc->speed = speed;
+	rc->width = width;
+	rc->bw = width * QCOM_PCIE_LINK_SPEED_TO_BW(speed);
 	ready = true;
 put_mhi:
 	put_device(mhi);
@@ -2782,7 +3042,8 @@ out:
 	return ready;
 }
 
-static bool psyche_drv_get_clocks(struct qcom_pcie *pcie)
+static bool psyche_drv_get_clocks(struct psyche_drv_rc *rc,
+				  struct qcom_pcie *pcie)
 {
 	static const char * const ids[] = {
 		"aux", "cfg", "bus_master", "bus_slave", "slave_q2a", "pipe"
@@ -2798,7 +3059,7 @@ static bool psyche_drv_get_clocks(struct qcom_pcie *pcie)
 		return false;
 
 	port = list_first_entry(&pcie->ports, struct qcom_pcie_port, list);
-	count = psyche_qmp_drv_clocks(port->phy, drv2.clocks);
+	count = psyche_qmp_drv_clocks(port->phy, rc->clocks);
 	if (count < 0)
 		return false;
 
@@ -2809,16 +3070,17 @@ static bool psyche_drv_get_clocks(struct qcom_pcie *pcie)
 				break;
 		if (j == res->num_clks || !res->clks[j].clk)
 			return false;
-		drv2.clocks[count + i] = res->clks[j];
+		rc->clocks[count + i] = res->clks[j];
 	}
 	/* Both PIPE votes must come up last and go away first. */
-	drv2.num_clocks = count + ARRAY_SIZE(ids);
-	for (i = count - 1; i < drv2.num_clocks - 2; i++)
-		swap(drv2.clocks[i], drv2.clocks[i + 1]);
+	rc->num_clocks = count + ARRAY_SIZE(ids);
+	for (i = count - 1; i < rc->num_clocks - 2; i++)
+		swap(rc->clocks[i], rc->clocks[i + 1]);
 	return true;
 }
 
-static void psyche_drv_msi_arm(struct dw_pcie *pci, bool block, bool use_wake)
+static void psyche_drv_msi_arm(struct psyche_drv_rc *rc, struct dw_pcie *pci,
+			       bool block, bool use_wake)
 {
 	struct dw_pcie_rp *pp = &pci->pp;
 	unsigned int ctrl, num_ctrls;
@@ -2830,7 +3092,7 @@ static void psyche_drv_msi_arm(struct dw_pcie *pci, bool block, bool use_wake)
 			  MAX_MSI_CTRLS);
 
 	if (block) {
-		if (drv2.msi_armed)
+		if (rc->msi_armed)
 			return;
 		/*
 		 * Disable and synchronize every parent MSI line first. With
@@ -2839,41 +3101,47 @@ static void psyche_drv_msi_arm(struct dw_pcie *pci, bool block, bool use_wake)
 		 * active before publishing the guarded ownership state.
 		 */
 		psyche_wifi_msi(pp, false);
-		raw_spin_lock_irqsave(&drv_msi_lock, flags);
-		drv2.msi_masked_mask = 0;
-		WRITE_ONCE(drv2.msi_woke, false);
-		drv2.msi_wake_mode = use_wake;
-		drv2.msi_armed = true;
-		WRITE_ONCE(drv2.msi_pp, use_wake ? pp : NULL);
-		/* Publish msi_pp before enabling lockless intercept fast-path. */
-		smp_store_release(&drv2.msi_intercept, use_wake);
-		raw_spin_unlock_irqrestore(&drv_msi_lock, flags);
+		raw_spin_lock_irqsave(&rc->msi_lock, flags);
+		rc->msi_masked_mask = 0;
+		WRITE_ONCE(rc->msi_woke, false);
+		rc->msi_wake_mode = use_wake;
+		rc->msi_armed = true;
+		WRITE_ONCE(rc->msi_pp, use_wake ? pp : NULL);
+		if (use_wake) {
+			/* Publish msi_pp before enabling lockless intercept fast-path. */
+			smp_store_release(&rc->msi_intercept, true);
+			atomic_inc_return_release(&drv_msi_armed_cnt);
+		}
+		raw_spin_unlock_irqrestore(&rc->msi_lock, flags);
 		if (use_wake)
 			psyche_wifi_msi(pp, true);
 		return;
 	}
 
-	if (!drv2.msi_armed)
+	if (!rc->msi_armed)
 		return;
 
-	if (!drv2.msi_wake_mode) {
-		raw_spin_lock_irqsave(&drv_msi_lock, flags);
-		drv2.msi_armed = false;
-		WRITE_ONCE(drv2.msi_pp, NULL);
-		raw_spin_unlock_irqrestore(&drv_msi_lock, flags);
+	if (!rc->msi_wake_mode) {
+		raw_spin_lock_irqsave(&rc->msi_lock, flags);
+		rc->msi_armed = false;
+		WRITE_ONCE(rc->msi_pp, NULL);
+		raw_spin_unlock_irqrestore(&rc->msi_lock, flags);
 		psyche_wifi_msi(pp, true);
 		return;
 	}
 
-	raw_spin_lock_irqsave(&drv_msi_lock, flags);
-	/* Pairs with smp_load_acquire() in psyche_pcie2_msi_intercept(). */
-	smp_store_release(&drv2.msi_intercept, false);
-	WRITE_ONCE(drv2.msi_pp, NULL);
-	masked = drv2.msi_masked_mask;
-	drv2.msi_masked_mask = 0;
-	drv2.msi_armed = false;
-	drv2.msi_wake_mode = false;
-	raw_spin_unlock_irqrestore(&drv_msi_lock, flags);
+	raw_spin_lock_irqsave(&rc->msi_lock, flags);
+	if (rc->msi_intercept) {
+		/* Pairs with smp_load_acquire() in psyche_pcie_msi_intercept(). */
+		smp_store_release(&rc->msi_intercept, false);
+		atomic_dec_return_release(&drv_msi_armed_cnt);
+	}
+	WRITE_ONCE(rc->msi_pp, NULL);
+	masked = rc->msi_masked_mask;
+	rc->msi_masked_mask = 0;
+	rc->msi_armed = false;
+	rc->msi_wake_mode = false;
+	raw_spin_unlock_irqrestore(&rc->msi_lock, flags);
 
 	/* Re-enable only the exact parent lines masked by the intercept ISR. */
 	for (ctrl = 0; ctrl < num_ctrls; ctrl++) {
@@ -2885,17 +3153,18 @@ static void psyche_drv_msi_arm(struct dw_pcie *pci, bool block, bool use_wake)
 }
 
 /* Permanently silence all parent MSI lines after unconfirmed DRV reclaim. */
-static void psyche_drv_msi_lockdown(struct dw_pcie *pci)
+static void psyche_drv_msi_lockdown(struct psyche_drv_rc *rc,
+				    struct dw_pcie *pci)
 {
 	struct dw_pcie_rp *pp = &pci->pp;
 	unsigned int ctrl, num_ctrls;
 	unsigned long flags;
 
-	if (!drv2.msi_armed) {
+	if (!rc->msi_armed) {
 		psyche_wifi_msi(pp, false);
 		return;
 	}
-	if (!drv2.msi_wake_mode)
+	if (!rc->msi_wake_mode)
 		return;
 
 	num_ctrls = min_t(unsigned int,
@@ -2904,61 +3173,72 @@ static void psyche_drv_msi_lockdown(struct dw_pcie *pci)
 	for (ctrl = 0; ctrl < num_ctrls; ctrl++) {
 		if (pp->msi_irq[ctrl] <= 0)
 			continue;
-		raw_spin_lock_irqsave(&drv_msi_lock, flags);
-		if (!(drv2.msi_masked_mask & BIT(ctrl))) {
-			drv2.msi_masked_mask |= BIT(ctrl);
+		raw_spin_lock_irqsave(&rc->msi_lock, flags);
+		if (!(rc->msi_masked_mask & BIT(ctrl))) {
+			rc->msi_masked_mask |= BIT(ctrl);
 			disable_irq_nosync(pp->msi_irq[ctrl]);
 		}
-		raw_spin_unlock_irqrestore(&drv_msi_lock, flags);
+		raw_spin_unlock_irqrestore(&rc->msi_lock, flags);
 		synchronize_irq(pp->msi_irq[ctrl]);
 	}
+
+	raw_spin_lock_irqsave(&rc->msi_lock, flags);
+	if (rc->msi_intercept) {
+		/* Pairs with smp_load_acquire() in psyche_pcie_msi_intercept(). */
+		smp_store_release(&rc->msi_intercept, false);
+		atomic_dec_return_release(&drv_msi_armed_cnt);
+	}
+	WRITE_ONCE(rc->msi_pp, NULL);
+	raw_spin_unlock_irqrestore(&rc->msi_lock, flags);
 }
 
-static void psyche_drv_ops_guard(struct dw_pcie *pci, bool block)
+static void psyche_drv_ops_guard(struct psyche_drv_rc *rc, struct dw_pcie *pci,
+				 bool block)
 {
 	struct dw_pcie_rp *pp = &pci->pp;
 	struct pci_bus *root = pp->bridge->bus;
 
-	if (block == drv2.ops_guarded)
+	if (block == rc->ops_guarded)
 		return;
 
 	/* Reuse the per-host DBI/config guards without entering Wi-Fi L2. */
 	if (block) {
-		drv2.child_ops = pci_bus_set_ops(drv2.bus, &psyche_offline_ops);
-		drv2.root_ops = pci_bus_set_ops(root, &psyche_offline_ops);
+		rc->child_ops = pci_bus_set_ops(rc->bus, &psyche_offline_ops);
+		rc->root_ops = pci_bus_set_ops(root, &psyche_offline_ops);
 		psyche_wifi_quiet(pci, true);
 	} else {
 		psyche_wifi_quiet(pci, false);
 		dw_pcie_msi_init(pp);
-		pci_bus_set_ops(root, drv2.root_ops);
-		pci_bus_set_ops(drv2.bus, drv2.child_ops);
+		pci_bus_set_ops(root, rc->root_ops);
+		pci_bus_set_ops(rc->bus, rc->child_ops);
 	}
-	drv2.ops_guarded = block;
+	rc->ops_guarded = block;
 }
 
-static int psyche_drv_reclaim(struct qcom_pcie *pcie)
+static int psyche_drv_reclaim(struct psyche_drv_rc *rc, struct qcom_pcie *pcie)
 {
 	struct device *dev = pcie->pci->dev;
 	void __iomem *reg = pcie->parf + PSYCHE_PARF_DRV;
 	int ret, i;
 
 	for (i = 0; i < 3; i++) {
-		ret = psyche_drv_send(false, 0, NULL);
+		ret = psyche_drv_send(rc, pcie, 0, 0, NULL);
 		if (ret != -EBUSY && ret != -EAGAIN)
 			break;
 		usleep_range(1000, 2000);
 	}
 	if (ret) {
 		spin_lock_irq(&drv_rx_lock);
-		drv2.armed = false;
+		rc->armed = false;
 		spin_unlock_irq(&drv_rx_lock);
-		psyche_drv_msi_lockdown(pcie->pci);
+		psyche_drv_msi_lockdown(rc, pcie->pci);
 		if (pcie->pci->ops == &dw_pcie_ops)
-			psyche_drv_ops_guard(pcie->pci, true);
-		drv2.active = true;
-		WRITE_ONCE(drv2.unowned, true);
-		dev_err(dev, "DRV reclaim unconfirmed: %d, disabling handoff\n", ret);
-		WRITE_ONCE(psyche_drv_mode, 0);
+			psyche_drv_ops_guard(rc, pcie->pci, true);
+		WRITE_ONCE(rc->active, true);
+		WRITE_ONCE(rc->unowned, true);
+		dev_err(dev, "DRV rc=%u reclaim unconfirmed: %d, disabling handoff\n",
+			rc->cfg->rc_id, ret);
+		psyche_drv_disable_mode(rc);
 		return ret;
 	}
 
@@ -2967,25 +3247,25 @@ static int psyche_drv_reclaim(struct qcom_pcie *pcie)
 	readl(reg);
 	writel(readl(reg) & ~BIT(3), reg);
 	readl(reg);
-	WRITE_ONCE(drv2.unowned, false);
+	WRITE_ONCE(rc->unowned, false);
 	return 0;
 }
 
 /*
- * Kona fast-suspend Gen1 scaling. Hold L0 across link retrain so L1.2 exit
- * latency cannot race with PCI_EXP_LNKSTA_LT polling, and verify both
- * negotiated speed and link width before returning.
+ * Kona fast-suspend Gen1 scaling (RC2 only; stock skips QCA6390 0x1101).
+ * Hold L0 across link retrain so L1.2 exit latency cannot race with
+ * PCI_EXP_LNKSTA_LT polling, and verify both negotiated speed and link width.
  */
-static int psyche_drv_speed(u16 speed)
+static int psyche_drv_speed(struct psyche_drv_rc *rc, u16 speed)
 {
-	struct pci_dev *rp = drv2.bus->self;
+	struct pci_dev *rp = rc->bus->self;
 	unsigned long deadline;
 	bool l0_held = false;
 	u16 link = 0;
 	int ret;
 
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
-	{
+	if (rc->cfg->rc_id == 2) {
 		u32 before, after, wait_us;
 		int l0_ret;
 
@@ -3014,7 +3294,7 @@ static int psyche_drv_speed(u16 speed)
 		}
 		if (!(link & PCI_EXP_LNKSTA_LT) &&
 		    FIELD_GET(PCI_EXP_LNKSTA_CLS, link) == speed &&
-		    (!drv2.width || FIELD_GET(PCI_EXP_LNKSTA_NLW, link) == drv2.width)) {
+		    (!rc->width || FIELD_GET(PCI_EXP_LNKSTA_NLW, link) == rc->width)) {
 			ret = 0;
 			goto out;
 		}
@@ -3049,107 +3329,158 @@ static void psyche_drv_timer_load(void __iomem *parf, u32 val)
 	readl(parf + PSYCHE_PARF_TIMER);
 }
 
-static int psyche_drv_timer_prepare(struct qcom_pcie *pcie)
+static int psyche_drv_timer_prepare(struct psyche_drv_rc *rc,
+				    struct qcom_pcie *pcie)
 {
 	void __iomem *parf = pcie->parf;
 
-	drv2.debug = readl(parf + PSYCHE_PARF_DEBUG);
-	drv2.timer = readl(parf + PSYCHE_PARF_TIMER);
-	if (drv2.debug == U32_MAX || drv2.timer == U32_MAX)
+	rc->debug = readl(parf + PSYCHE_PARF_DEBUG);
+	rc->timer = readl(parf + PSYCHE_PARF_TIMER);
+	if (rc->debug == U32_MAX || rc->timer == U32_MAX)
 		return -EIO;
-	drv2.timer_saved = true;
-	writel(drv2.debug & ~BIT(0), parf + PSYCHE_PARF_DEBUG);
+	rc->timer_saved = true;
+	writel(rc->debug & ~BIT(0), parf + PSYCHE_PARF_DEBUG);
 	readl(parf + PSYCHE_PARF_DEBUG);
 	writel(0, parf + PSYCHE_PARF_TIMER);
 	readl(parf + PSYCHE_PARF_TIMER);
 	return 0;
 }
 
-static void psyche_drv_timer_restore(struct qcom_pcie *pcie)
+static void psyche_drv_timer_restore(struct psyche_drv_rc *rc,
+				     struct qcom_pcie *pcie)
 {
 	void __iomem *parf = pcie->parf;
 
-	if (!drv2.timer_saved)
+	if (!rc->timer_saved)
 		return;
-	drv2.timer_saved = false;
-	psyche_drv_timer_load(parf, drv2.timer);
-	writel(drv2.debug, parf + PSYCHE_PARF_DEBUG);
+	rc->timer_saved = false;
+	psyche_drv_timer_load(parf, rc->timer);
+	writel(rc->debug, parf + PSYCHE_PARF_DEBUG);
 	readl(parf + PSYCHE_PARF_DEBUG);
 }
 
-static int psyche_drv_unscale(struct qcom_pcie *pcie)
+static int psyche_drv_unscale(struct psyche_drv_rc *rc, struct qcom_pcie *pcie)
 {
 	int ret = 0;
 
-	if (!drv2.scaled)
+	if (!rc->scaled)
 		return 0;
-	drv2.scaled = false;
-	if (drv2.speed != PCI_EXP_LNKCTL2_TLS_2_5GT) {
-		ret = psyche_drv_speed(drv2.speed);
-		if (pcie_capability_clear_and_set_word(drv2.bus->self, PCI_EXP_LNKCTL2,
-						       PCI_EXP_LNKCTL2_TLS, drv2.target))
+	rc->scaled = false;
+	if (rc->speed != PCI_EXP_LNKCTL2_TLS_2_5GT) {
+		ret = psyche_drv_speed(rc, rc->speed);
+		if (pcie_capability_clear_and_set_word(rc->bus->self, PCI_EXP_LNKCTL2,
+						       PCI_EXP_LNKCTL2_TLS, rc->target))
 			ret = -EIO;
 	}
 	return ret;
 }
 
-static int psyche_drv_scale(struct qcom_pcie *pcie)
+static int psyche_drv_scale(struct psyche_drv_rc *rc, struct qcom_pcie *pcie)
 {
 	u16 ctl;
 	int ret = 0;
 
-	if (pcie_capability_read_word(drv2.bus->self, PCI_EXP_LNKCTL2, &ctl))
+	if (pcie_capability_read_word(rc->bus->self, PCI_EXP_LNKCTL2, &ctl))
 		return -EIO;
-	drv2.target = ctl & PCI_EXP_LNKCTL2_TLS;
-	if (!drv2.target)
+	rc->target = ctl & PCI_EXP_LNKCTL2_TLS;
+	if (!rc->target)
 		return -EIO;
-	drv2.scaled = true;
-	if (drv2.speed != PCI_EXP_LNKCTL2_TLS_2_5GT)
-		ret = psyche_drv_speed(PCI_EXP_LNKCTL2_TLS_2_5GT);
+	rc->scaled = true;
+	if (rc->speed != PCI_EXP_LNKCTL2_TLS_2_5GT)
+		ret = psyche_drv_speed(rc, PCI_EXP_LNKCTL2_TLS_2_5GT);
 	return ret;
 }
 
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
-static void psyche_drv_unscale_abort(void)
+static bool psyche_drv_is_scaled(struct qcom_pcie *pcie)
 {
-	drv2.scaled = false;
+	struct psyche_drv_rc *rc = psyche_drv_rc_for_pcie(pcie);
+
+	return rc && READ_ONCE(rc->scaled);
+}
+
+static int psyche_drv_unscale_pcie(struct qcom_pcie *pcie)
+{
+	struct psyche_drv_rc *rc = psyche_drv_rc_for_pcie(pcie);
+
+	return rc ? psyche_drv_unscale(rc, pcie) : 0;
+}
+
+static void psyche_drv_unscale_abort(struct qcom_pcie *pcie)
+{
+	struct psyche_drv_rc *rc = psyche_drv_rc_for_pcie(pcie);
+
+	if (rc)
+		rc->scaled = false;
 }
 #endif
 
-static bool psyche_drv_abort(struct qcom_pcie *pcie)
+static bool psyche_drv_abort(struct psyche_drv_rc *rc, struct qcom_pcie *pcie)
 {
 	return gpiod_get_raw_value(pcie->wake_gpio) != 1 || pm_wakeup_pending() ||
-	       READ_ONCE(drv2.msi_woke) || READ_ONCE(drv2.epoch) != drv2.session;
+	       READ_ONCE(rc->msi_woke) || READ_ONCE(drv_bus.epoch) != rc->session;
 }
 
-static void psyche_drv_wait_l1_idle(struct qcom_pcie *pcie)
+static int psyche_drv_restore_clocks(struct psyche_drv_rc *rc)
 {
-	u32 state;
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		ret = clk_bulk_prepare_enable(rc->num_clocks, rc->clocks);
+		if (!ret)
+			return 0;
+		usleep_range(1000, 2000);
+	}
+	psyche_drv_disable_mode(rc);
+	return ret;
+}
+
+static u32 psyche_drv_wait_l1_idle(struct psyche_drv_rc *rc, struct qcom_pcie *pcie)
+{
+	ktime_t start = ktime_get();
+	u32 state, ms = 20;
+
+	if (!rc->cfg->rc_id)
+		ms = clamp(READ_ONCE(psyche_drv_rc0_l1_wait_ms), 5U, 200U);
 
 	readl_poll_timeout(pcie->parf + PARF_LTSSM, state,
 			   (state & 0x3f) == 0x14 ||
 			   !dw_pcie_link_up(pcie->pci) ||
 			   pm_wakeup_pending() ||
 			   gpiod_get_raw_value(pcie->wake_gpio) != 1,
-			   250, 20000);
+			   250, ms * USEC_PER_MSEC);
+	rc->ltssm = state & 0x3f;
+	return ktime_us_delta(ktime_get(), start);
 }
 
 static int psyche_drv_suspend(struct qcom_pcie *pcie)
 {
-	unsigned int mode = READ_ONCE(psyche_drv_mode);
+	struct psyche_drv_rc *rc;
 	struct device *dev = pcie->pci->dev;
 	bool sent = false, fast = false, ready, use_msi_wake;
-	u32 drv_timeout_ms;
+	unsigned int mode;
+	const char *stage = "ready";
+	u32 drv_timeout_ms, wait_us = 0;
 	int ret;
 
-	if (!mode || mode > 3 || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
-	    strcmp(dev_name(dev), "1c10000.pcie") || !of_machine_is_compatible("xiaomi,psyche"))
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    !of_machine_is_compatible("xiaomi,psyche"))
 		return 0;
 
-	WRITE_ONCE(drv2.msi_woke, false);
-	ready = psyche_drv_ready(pcie, &fast);
+	rc = psyche_drv_rc_for_pcie(pcie);
+	if (!rc)
+		return 0;
 
-	if (!pcie->wake_registered || !pcie->wake_gpio) {
+	mode = psyche_drv_get_mode(rc);
+	if (!mode)
+		return 0;
+
+	WRITE_ONCE(rc->msi_woke, false);
+	rc->ltssm = U32_MAX;
+	ready = psyche_drv_ready(rc, pcie, &fast);
+
+	if (!pcie->wake_registered || !pcie->wake_gpio ||
+	    (rc->cfg->rc_id == 0 && !pcie->wake_irq_armed)) {
 		if (fast && mode >= 2)
 			goto unwind;
 		return 0;
@@ -3167,173 +3498,260 @@ static int psyche_drv_suspend(struct qcom_pcie *pcie)
 		return 0;
 	}
 
-	if (mode >= 2 && !psyche_drv_get_clocks(pcie)) {
+	stage = "prepare";
+	if (mode >= 2 && !psyche_drv_get_clocks(rc, pcie)) {
 		if (fast)
 			goto unwind;
 		return 0;
 	}
 
-	if (!READ_ONCE(drv2.rpdev)) {
+	if (!READ_ONCE(drv_bus.rpdev)) {
 		if (fast && mode >= 2)
 			goto unwind;
 		return 0;
 	}
 
-	if (mode >= 2 && psyche_drv_timer_prepare(pcie)) {
-		dev_warn(dev, "DRV skip mode=%u PARF timer read failed\n", mode);
+	if (mode >= 2 && psyche_drv_timer_prepare(rc, pcie)) {
+		dev_warn(dev, "DRV rc=%u skip mode=%u PARF timer read failed\n",
+			 rc->cfg->rc_id, mode);
 		if (fast)
 			goto unwind;
 		return 0;
 	}
-	if (mode == 3 && (psyche_drv_scale(pcie) || !dw_pcie_link_up(pcie->pci) ||
-			  pm_wakeup_pending() ||
-			  gpiod_get_raw_value(pcie->wake_gpio) != 1))
+	stage = "scale";
+	if (mode == 3 && rc->cfg->allow_scale &&
+	    (psyche_drv_scale(rc, pcie) || !dw_pcie_link_up(pcie->pci) ||
+	     pm_wakeup_pending() ||
+	     gpiod_get_raw_value(pcie->wake_gpio) != 1))
 		goto unwind;
 
-	if (mode >= 2)
-		psyche_drv_wait_l1_idle(pcie);
-
 	if (mode >= 2) {
-		u32 state = readl(pcie->parf + PARF_LTSSM) & 0x3f;
-
-		if (state != 0x14 || !dw_pcie_link_up(pcie->pci) ||
+		stage = "l1";
+		wait_us = psyche_drv_wait_l1_idle(rc, pcie);
+		if (rc->ltssm != 0x14 || !dw_pcie_link_up(pcie->pci) ||
 		    pm_wakeup_pending() ||
 		    gpiod_get_raw_value(pcie->wake_gpio) != 1) {
-			if (drv2.scaled || fast)
+			if (rc->scaled || fast)
 				goto unwind;
-			psyche_drv_timer_restore(pcie);
+			psyche_drv_timer_restore(rc, pcie);
 			return 0;
 		}
 	}
 
-	if (drv2.fast_m3 && !psyche_drv_fast_recheck(pcie))
+	stage = "fast-m3";
+	if (rc->fast_m3 && !psyche_drv_fast_recheck(rc, pcie))
 		goto unwind;
 
-	/* Match stock conditional DRV timeout: 100 ms when !wake_set, else 0. */
-	drv_timeout_ms = drv2.saved_wake_set ? 0 : PSYCHE_DRV_TIMEOUT_MS;
+	/* Match stock conditional DRV timeout: rc->cfg->timeout_ms when !wake_set, else 0. */
+	drv_timeout_ms = rc->saved_wake_set ? 0 : rc->cfg->timeout_ms;
 	use_msi_wake = READ_ONCE(psyche_drv_msi_wake);
 
 	/* Protect parent MSI before transferring RC ownership to DRV. */
-	psyche_drv_msi_arm(pcie->pci, true, use_msi_wake);
-	if (READ_ONCE(drv2.msi_woke) || pm_wakeup_pending()) {
-		psyche_drv_msi_arm(pcie->pci, false, false);
+	stage = "msi";
+	psyche_drv_msi_arm(rc, pcie->pci, true, use_msi_wake);
+	if (READ_ONCE(rc->msi_woke) || pm_wakeup_pending()) {
+		psyche_drv_msi_arm(rc, pcie->pci, false, false);
 		goto unwind;
 	}
 
-	ret = psyche_drv_send(true, drv_timeout_ms, &sent);
+	stage = "send";
+	{
+		int tries;
+
+		for (tries = 0; tries < 3; tries++) {
+			ret = psyche_drv_send(rc, pcie, mode, drv_timeout_ms, &sent);
+			if (sent || (ret != -EBUSY && ret != -EAGAIN) ||
+			    psyche_drv_abort(rc, pcie))
+				break;
+			usleep_range(1000, 2000);
+		}
+	}
+	if (ret == -ECANCELED && !sent) {
+		psyche_drv_msi_arm(rc, pcie->pci, false, false);
+		goto unwind;
+	}
 	if (ret) {
-		dev_warn(dev, "DRV fallback mode=%u sent=%d ret=%d clocks on\n",
-			 mode, sent, ret);
+		dev_warn(dev, "DRV rc=%u fallback mode=%u sent=%d ret=%d clocks on\n",
+			 rc->cfg->rc_id, mode, sent, ret);
 		/*
 		 * Only an unsent request or explicit rejection (-EREMOTEIO)
 		 * leaves AP ownership certain; timeout or session loss after
 		 * send must reclaim or stay guarded as unowned.
 		 */
-		if (sent && ret != -EREMOTEIO && psyche_drv_reclaim(pcie))
+		if (sent && ret != -EREMOTEIO && psyche_drv_reclaim(rc, pcie))
 			return -EIO;
-		psyche_drv_msi_arm(pcie->pci, false, false);
-		psyche_drv_timer_restore(pcie);
-		if (psyche_drv_unscale(pcie) || (fast && mode >= 2)) {
-			qcom_pcie_icc_opp_update(pcie);
-			return -EBUSY;
-		}
+		psyche_drv_msi_arm(rc, pcie->pci, false, false);
+		psyche_drv_timer_restore(rc, pcie);
+		if (psyche_drv_unscale(rc, pcie) || (fast && mode >= 2))
+			goto busy;
 		return 0;
 	}
 
-	if (psyche_drv_abort(pcie))
+	stage = "ack";
+	if (psyche_drv_abort(rc, pcie) ||
+	    (rc->fast_m3 && !psyche_drv_fast_recheck(rc, pcie)))
 		goto cancel;
 
 	if (mode >= 2) {
-		psyche_drv_ops_guard(pcie->pci, true);
+		stage = "gate";
+		psyche_drv_ops_guard(rc, pcie->pci, true);
+		/* Keep PHY power, resets, PERST, TBU and external reference intact. */
+		clk_bulk_disable_unprepare(rc->num_clocks, rc->clocks);
+		WRITE_ONCE(rc->gated, true);
 		ret = icc_set_bw(pcie->icc_mem, 0, 0);
-		if (ret || psyche_drv_abort(pcie)) {
-			icc_set_bw(pcie->icc_mem, 0, drv2.bw);
-			if (psyche_drv_reclaim(pcie))
+		if (ret || psyche_drv_abort(rc, pcie)) {
+			ret = icc_set_bw(pcie->icc_mem, 0, rc->bw);
+			if (ret)
+				dev_err(dev, "DRV rc=%u bandwidth rollback failed: %d\n",
+					rc->cfg->rc_id, ret);
+			ret = psyche_drv_restore_clocks(rc);
+			if (ret) {
+				WRITE_ONCE(rc->active, true);
+				WRITE_ONCE(rc->unowned, true);
+				psyche_drv_msi_lockdown(rc, pcie->pci);
+				dev_crit(dev, "DRV rc=%u clock rollback failed: %d, DBI blocked\n",
+					 rc->cfg->rc_id, ret);
 				return -EIO;
-			psyche_drv_ops_guard(pcie->pci, false);
-			psyche_drv_msi_arm(pcie->pci, false, false);
+			}
+			WRITE_ONCE(rc->gated, false);
+			if (psyche_drv_reclaim(rc, pcie))
+				return -EIO;
+			psyche_drv_ops_guard(rc, pcie->pci, false);
+			psyche_drv_msi_arm(rc, pcie->pci, false, false);
 			goto unwind;
 		}
-		/* Keep PHY power, resets, PERST, TBU and external reference intact. */
-		clk_bulk_disable_unprepare(drv2.num_clocks, drv2.clocks);
-		drv2.gated = true;
 	}
-	drv2.active = true;
+	WRITE_ONCE(rc->active, true);
 	return 0;
 
 cancel:
-	if (psyche_drv_reclaim(pcie))
+	if (psyche_drv_reclaim(rc, pcie))
 		return -EIO;
-	psyche_drv_msi_arm(pcie->pci, false, false);
+	psyche_drv_msi_arm(rc, pcie->pci, false, false);
 unwind:
-	psyche_drv_timer_restore(pcie);
-	psyche_drv_unscale(pcie);
+	psyche_drv_timer_restore(rc, pcie);
+	ret = psyche_drv_unscale(rc, pcie);
+	if (ret)
+		dev_err(dev, "DRV rc=%u suspend unwind link speed restore failed: %d\n",
+			rc->cfg->rc_id, ret);
+busy:
 	qcom_pcie_icc_opp_update(pcie);
+	dev_info_ratelimited(dev, "DRV rc=%u unwind stage=%s ltssm=%#x wait_us=%u msi_woke=%d wake_pend=%d wake_gpio=%d\n",
+			     rc->cfg->rc_id, stage, rc->ltssm, wait_us,
+			     READ_ONCE(rc->msi_woke), pm_wakeup_pending(),
+			     pcie->wake_gpio ? gpiod_get_raw_value(pcie->wake_gpio) : -1);
 	return -EBUSY;
 }
 
 static int psyche_drv_resume(struct qcom_pcie *pcie)
 {
+	struct psyche_drv_rc *rc = psyche_drv_rc_for_pcie(pcie);
 	struct device *dev = pcie->pci->dev;
-	int i, ret, bw_ret = 0;
+	int ret, bw_ret = 0;
 
-	if (strcmp(dev_name(dev), "1c10000.pcie") || !drv2.active)
+	if (!rc || !rc->active)
 		return 0;
 
-	if (drv2.unowned)
+	if (rc->unowned)
 		return -EIO;
 
-	if (drv2.gated) {
-		for (i = 0; i < 3; i++) {
-			ret = clk_bulk_prepare_enable(drv2.num_clocks, drv2.clocks);
-			if (!ret)
-				break;
-			usleep_range(1000, 2000);
-		}
+	if (rc->gated) {
+		bw_ret = icc_set_bw(pcie->icc_mem, 0, rc->bw);
+		if (bw_ret)
+			dev_err(dev, "DRV rc=%u bandwidth restore failed: %d\n",
+				rc->cfg->rc_id, bw_ret);
+		ret = psyche_drv_restore_clocks(rc);
 		if (ret) {
-			WRITE_ONCE(psyche_drv_mode, 0);
-			dev_crit(dev, "DRV clock restore failed: %d, DBI blocked\n", ret);
+			dev_crit(dev, "DRV rc=%u clock restore failed: %d, DBI blocked\n",
+				 rc->cfg->rc_id, ret);
 			return ret;
 		}
-		bw_ret = icc_set_bw(pcie->icc_mem, 0, drv2.bw);
-		if (bw_ret)
-			dev_err(dev, "DRV bandwidth restore failed: %d\n", bw_ret);
 	}
-	ret = psyche_drv_reclaim(pcie);
+	ret = psyche_drv_reclaim(rc, pcie);
 	if (ret)
 		return ret;
-	if (drv2.gated)
-		psyche_drv_ops_guard(pcie->pci, false);
-	psyche_drv_msi_arm(pcie->pci, false, false);
-	psyche_drv_timer_restore(pcie);
-	drv2.gated = false;
-	drv2.active = false;
+	if (rc->gated)
+		psyche_drv_ops_guard(rc, pcie->pci, false);
+	psyche_drv_msi_arm(rc, pcie->pci, false, false);
+	psyche_drv_timer_restore(rc, pcie);
+	WRITE_ONCE(rc->gated, false);
+	WRITE_ONCE(rc->active, false);
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
-	if (bw_ret && drv2.scaled)
-		psyche_drv_unscale(pcie);
+	if (bw_ret && rc->scaled)
+		psyche_drv_unscale(rc, pcie);
 #else
-	if (drv2.scaled && psyche_drv_unscale(pcie))
+	if (rc->scaled && psyche_drv_unscale(rc, pcie))
 		ret = -EIO;
 	return ret ?: bw_ret;
 #endif
 	return bw_ret;
+}
+
+static int psyche_pcie_suspend_late(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pcie || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    !of_machine_is_compatible("xiaomi,psyche") ||
+	    strcmp(dev_name(dev), "1c00000.pcie") ||
+	    !pcie->wake_registered || !pcie->wake_gpio || pcie->wake_irq <= 0 ||
+	    !device_may_wakeup(dev) || pcie->suspended || pcie->wifi_bus ||
+	    pcie->pci->ops != &dw_pcie_ops ||
+	    READ_ONCE(drv_rc[PSYCHE_DRV_SLOT_RC0].unowned))
+		return 0;
+
+	if (!psyche_drv_fast_recheck(&drv_rc[PSYCHE_DRV_SLOT_RC0], pcie))
+		return 0;
+
+	if (gpiod_get_raw_value(pcie->wake_gpio) != 1)
+		return -EBUSY;
+
+	/* Clear any stale GICv3 edge latched while Wi-Fi was OFF / in L2. */
+	irq_set_irqchip_state(pcie->wake_irq, IRQCHIP_STATE_PENDING, false);
+	ret = enable_irq_wake(pcie->wake_irq);
+	if (ret) {
+		dev_warn(dev, "WAKE# enable_irq_wake failed: %d\n", ret);
+		return 0;
+	}
+	enable_irq(pcie->wake_irq);
+	pcie->wake_irq_armed = true;
+	return 0;
+}
+
+static int psyche_pcie_resume_early(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (!pcie || !pcie->wake_irq_armed)
+		return 0;
+
+	disable_irq_wake(pcie->wake_irq);
+	disable_irq(pcie->wake_irq);
+	pcie->wake_irq_armed = false;
+	return 0;
 }
 #else
 static void psyche_drv_msi_setup(struct qcom_pcie *pcie)
 {
 }
 
-static void psyche_drv_msi_release(void)
+static void psyche_drv_msi_release(struct qcom_pcie *pcie)
 {
 }
 
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
-static int psyche_drv_unscale(struct qcom_pcie *pcie)
+static bool psyche_drv_is_scaled(struct qcom_pcie *pcie)
+{
+	return false;
+}
+
+static int psyche_drv_unscale_pcie(struct qcom_pcie *pcie)
 {
 	return 0;
 }
 
-static void psyche_drv_unscale_abort(void)
+static void psyche_drv_unscale_abort(struct qcom_pcie *pcie)
 {
 }
 #endif
@@ -3343,7 +3761,8 @@ static int psyche_drv_suspend(struct qcom_pcie *pcie)
 	return 0;
 }
 
-static void psyche_drv_status(bool *active, bool *gated, bool *unowned)
+static void psyche_drv_status(struct qcom_pcie *pcie, bool *active,
+			      bool *gated, bool *unowned)
 {
 	*active = false;
 	*gated = false;
@@ -3354,8 +3773,19 @@ static int psyche_drv_resume(struct qcom_pcie *pcie)
 {
 	return 0;
 }
+
+static int psyche_pcie_suspend_late(struct device *dev)
+{
+	return 0;
+}
+
+static int psyche_pcie_resume_early(struct device *dev)
+{
+	return 0;
+}
 #endif
 
+static struct qcom_pcie *psyche_pcie0;
 static struct qcom_pcie *psyche_pcie2;
 
 static bool psyche_mmio_ok(struct qcom_pcie *pcie)
@@ -3364,10 +3794,39 @@ static bool psyche_mmio_ok(struct qcom_pcie *pcie)
 	bool ops_ok = READ_ONCE(pcie->pci->ops) == &dw_pcie_ops;
 	bool active = false, gated = false, unowned = false;
 
-	if (pcie == psyche_pcie2)
-		psyche_drv_status(&active, &gated, &unowned);
+	if (pcie == READ_ONCE(psyche_pcie0) || pcie == READ_ONCE(psyche_pcie2))
+		psyche_drv_status(pcie, &active, &gated, &unowned);
 
 	return !suspended && ops_ok && pcie->parf && !active && !gated && !unowned;
+}
+
+static __maybe_unused enum psyche_pcie_link_state psyche_pcie_rc_link_state(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci;
+	u16 cap, link;
+
+	if (!pcie || !psyche_mmio_ok(pcie) ||
+	    READ_ONCE(pcie->mission_quiesced))
+		return PSYCHE_PCIE_LINK_UNKNOWN;
+
+	pci = pcie->pci;
+	if (!pci->dbi_base)
+		return PSYCHE_PCIE_LINK_UNKNOWN;
+	cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	if (!cap)
+		return PSYCHE_PCIE_LINK_UNKNOWN;
+
+	link = readw(pci->dbi_base + cap + PCI_EXP_LNKSTA);
+	if (link == U16_MAX)
+		return PSYCHE_PCIE_LINK_UNKNOWN;
+
+	/* L1 exit can assert LT during Recovery while the data link stays active. */
+	if (link & PCI_EXP_LNKSTA_DLLLA)
+		return PSYCHE_PCIE_LINK_UP;
+	if (link & PCI_EXP_LNKSTA_LT)
+		return PSYCHE_PCIE_LINK_UNKNOWN;
+
+	return PSYCHE_PCIE_LINK_DOWN;
 }
 
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
@@ -3396,9 +3855,7 @@ MODULE_PARM_DESC(psyche_l0_db_mode, "SDX55M EFS doorbells: 0 direct, 1 require L
 static DEFINE_MUTEX(psyche_l0_lock);
 static unsigned int l0_users;
 static bool l0_restore_pending;
-static u16 saved_l1;
 static u32 saved_req;
-static struct pci_dev *l0_rp;
 
 unsigned int psyche_l0_db_mode(void)
 {
@@ -3418,28 +3875,27 @@ bool psyche_pcie2_link_ready(void)
 	return psyche_l0_ready(READ_ONCE(psyche_pcie2));
 }
 
-/* M3 exit must not trust DLLLA alone or touch an unowned DBI window. */
+enum psyche_pcie_link_state psyche_pcie2_link_state(void)
+{
+	return psyche_pcie_rc_link_state(READ_ONCE(psyche_pcie2));
+}
+EXPORT_SYMBOL_GPL(psyche_pcie2_link_state);
+
+static bool psyche_pcie_rc_resume_ready(struct qcom_pcie *pcie)
+{
+	return psyche_pcie_rc_link_state(pcie) == PSYCHE_PCIE_LINK_UP;
+}
+
+bool psyche_pcie0_resume_ready(void)
+{
+	return psyche_pcie_rc_resume_ready(READ_ONCE(psyche_pcie0));
+}
+
 bool psyche_pcie2_resume_ready(void)
 {
-	struct qcom_pcie *pcie = READ_ONCE(psyche_pcie2);
-	struct dw_pcie *pci;
-	u16 cap, link;
-
-	if (!pcie || !psyche_mmio_ok(pcie) ||
-	    READ_ONCE(pcie->mission_quiesced))
-		return false;
-
-	pci = pcie->pci;
-	if (!pci->dbi_base)
-		return false;
-	cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
-	if (!cap)
-		return false;
-
-	link = readw(pci->dbi_base + cap + PCI_EXP_LNKSTA);
-	return link != U16_MAX && !(link & PCI_EXP_LNKSTA_LT) &&
-	       (link & PCI_EXP_LNKSTA_DLLLA);
+	return psyche_pcie_rc_resume_ready(READ_ONCE(psyche_pcie2));
 }
+EXPORT_SYMBOL_GPL(psyche_pcie2_resume_ready);
 
 /* Direct mode runs under MHI PM exclusion and cannot take a mutex. */
 u32 psyche_pcie2_ltssm(void)
@@ -3452,34 +3908,21 @@ u32 psyche_pcie2_ltssm(void)
 	return readl(pcie->parf + PARF_LTSSM) & 0x3f;
 }
 
-static bool psyche_l0_restore(struct qcom_pcie *pcie, struct pci_dev *rp)
+static bool psyche_l0_restore(struct qcom_pcie *pcie)
 {
 	void __iomem *pm = pcie->parf + PARF_PM_CTRL;
-	bool ok = true;
-	u16 ctl;
 
 	writel((readl(pm) & ~REQ_NOT_ENTR_L1) | saved_req, pm);
 	if ((readl(pm) & REQ_NOT_ENTR_L1) != saved_req) {
 		dev_err(pcie->pci->dev, "PARF L1 restore failed\n");
-		ok = false;
+		return false;
 	}
-	if (!rp ||
-	    pcie_capability_clear_and_set_word(rp, PCI_EXP_LNKCTL,
-					       PCI_EXP_LNKCTL_ASPM_L1, saved_l1) ||
-	    pcie_capability_read_word(rp, PCI_EXP_LNKCTL, &ctl) ||
-	    (ctl & PCI_EXP_LNKCTL_ASPM_L1) != saved_l1) {
-		dev_err(pcie->pci->dev, "L1 restore failed\n");
-		ok = false;
-	}
-	if (ok)
-		WRITE_ONCE(l0_restore_pending, false);
-	return ok;
+	WRITE_ONCE(l0_restore_pending, false);
+	return true;
 }
 
 static void psyche_pcie2_l0_try_restore(struct qcom_pcie *pcie)
 {
-	struct pci_dev *rp;
-
 	if (!READ_ONCE(l0_restore_pending))
 		return;
 
@@ -3489,11 +3932,7 @@ static void psyche_pcie2_l0_try_restore(struct qcom_pcie *pcie)
 	    !psyche_l0_ready(pcie))
 		return;
 
-	rp = pci_get_slot(pcie->pci->pp.bridge->bus, PCI_DEVFN(0, 0));
-	if (!rp)
-		return;
-	psyche_l0_restore(pcie, rp);
-	pci_dev_put(rp);
+	psyche_l0_restore(pcie);
 }
 
 static int psyche_pcie2_l0_acquire_timeout(u32 *before, u32 *after,
@@ -3503,7 +3942,6 @@ static int psyche_pcie2_l0_acquire_timeout(u32 *before, u32 *after,
 	void __iomem *pm;
 	ktime_t start;
 	int ret = -EIO;
-	u16 ctl;
 
 	*before = *after = U32_MAX;
 	*wait_us = 0;
@@ -3518,28 +3956,21 @@ static int psyche_pcie2_l0_acquire_timeout(u32 *before, u32 *after,
 
 	*before = readl(pcie->parf + PARF_LTSSM) & 0x3f;
 	if (!l0_users) {
-		l0_rp = pci_get_slot(pcie->pci->pp.bridge->bus, PCI_DEVFN(0, 0));
-		if (!l0_rp)
-			return -ENODEV;
-
 		pm = pcie->parf + PARF_PM_CTRL;
 		if (l0_restore_pending) {
-			/* Restore the preserved ASPM snapshot before touching L1 again. */
-			if (!psyche_l0_restore(pcie, l0_rp))
-				goto put;
+			/* Restore the preserved PARF L1 snapshot first. */
+			if (!psyche_l0_restore(pcie))
+				return -EIO;
 			*before = readl(pcie->parf + PARF_LTSSM) & 0x3f;
 		} else {
-			if (pcie_capability_read_word(l0_rp, PCI_EXP_LNKCTL, &ctl))
-				goto put;
-			saved_l1 = ctl & PCI_EXP_LNKCTL_ASPM_L1;
 			saved_req = readl(pm) & REQ_NOT_ENTR_L1;
 		}
 
-		if (pcie_capability_clear_word(l0_rp, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPM_L1) ||
-		    pcie_capability_read_word(l0_rp, PCI_EXP_LNKCTL, &ctl) ||
-		    (ctl & PCI_EXP_LNKCTL_ASPM_L1))
-			goto restore;
-
+		/*
+		 * Hold L0 via PARF_PM_CTRL.REQ_NOT_ENTR_L1 only; clearing RP
+		 * PCI_EXP_LNKCTL_ASPM_L1 alone while EP L1 and L1.2 remain
+		 * enabled violates PCIe r6.2 sec 5.5.4.
+		 */
 		writel(readl(pm) | REQ_NOT_ENTR_L1, pm);
 		if (!(readl(pm) & REQ_NOT_ENTR_L1))
 			goto restore;
@@ -3570,11 +4001,8 @@ failed:
 	if (l0_users)
 		return ret;
 restore:
-	if (!psyche_l0_ready(pcie) || !psyche_l0_restore(pcie, l0_rp))
+	if (!psyche_l0_ready(pcie) || !psyche_l0_restore(pcie))
 		WRITE_ONCE(l0_restore_pending, true);
-put:
-	pci_dev_put(l0_rp);
-	l0_rp = NULL;
 	return ret;
 }
 
@@ -3595,10 +4023,8 @@ void psyche_pcie2_l0_release(void)
 		return;
 
 	pcie = psyche_pcie2;
-	if (!psyche_l0_ready(pcie) || !psyche_l0_restore(pcie, l0_rp))
+	if (!psyche_l0_ready(pcie) || !psyche_l0_restore(pcie))
 		WRITE_ONCE(l0_restore_pending, true);
-	pci_dev_put(l0_rp);
-	l0_rp = NULL;
 }
 
 static unsigned int psyche_mission_cycle = 2;
@@ -4198,8 +4624,12 @@ static void psyche_host_release(void *data)
 	guard(mutex)(&psyche_l0_lock);
 #endif
 	guard(mutex)(&psyche_host_lock);
+	if (psyche_pcie0 == pcie) {
+		psyche_drv_msi_release(pcie);
+		WRITE_ONCE(psyche_pcie0, NULL);
+	}
 	if (psyche_pcie2 == pcie) {
-		psyche_drv_msi_release();
+		psyche_drv_msi_release(pcie);
 		WRITE_ONCE(psyche_pcie2, NULL);
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
 		WRITE_ONCE(l0_restore_pending, false);
@@ -4214,7 +4644,13 @@ static void psyche_host_init(struct qcom_pcie *pcie)
 	if (devm_add_action(dev, psyche_host_release, pcie))
 		return;
 
-	if (!strcmp(dev_name(dev), "1c10000.pcie")) {
+	if (!strcmp(dev_name(dev), "1c00000.pcie")) {
+		guard(mutex)(&psyche_host_lock);
+		if (!pcie->parf || psyche_pcie0)
+			return;
+		WRITE_ONCE(psyche_pcie0, pcie);
+		psyche_drv_msi_setup(pcie);
+	} else if (!strcmp(dev_name(dev), "1c10000.pcie")) {
 		guard(mutex)(&psyche_host_lock);
 		if (!pcie->parf || psyche_pcie2)
 			return;
@@ -4225,7 +4661,9 @@ static void psyche_host_init(struct qcom_pcie *pcie)
 
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
+	struct pci_host_bridge *bridge;
 	struct qcom_pcie *pcie;
+	bool rc2;
 	int ret = 0;
 
 	pcie = dev_get_drvdata(dev);
@@ -4233,10 +4671,14 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		return 0;
 
 	/* A previous failed host init must not lead to an unclocked DBI read. */
-	if (pcie->wifi_bus || pcie->pci->ops == &psyche_wifi_quiet_ops)
+	if (pcie->suspended || pcie->wifi_bus || pcie->pci->ops == &psyche_wifi_quiet_ops)
 		return -EIO;
 
-	if (pcie->wake_gpio && gpiod_get_raw_value(pcie->wake_gpio) == 0) {
+	rc2 = pcie == READ_ONCE(psyche_pcie2);
+	bridge = pcie->pci->pp.bridge;
+	if (pcie->wake_gpio &&
+	    (rc2 ? dw_pcie_link_up(pcie->pci) : pcie->wake_irq_armed) &&
+	    gpiod_get_raw_value(pcie->wake_gpio) == 0) {
 		dev_dbg(dev, "WAKE# asserted during suspend_noirq\n");
 		return -EBUSY;
 	}
@@ -4270,7 +4712,9 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	 * powerdown state. This will affect the lifetime of the storage devices
 	 * like NVMe.
 	 */
-	if (!dw_pcie_link_up(pcie->pci)) {
+	/* Enumerated RC2 devices still need DBI during resume and removal. */
+	if (!dw_pcie_link_up(pcie->pci) &&
+	    !(rc2 && bridge && bridge->bus && !list_empty(&bridge->bus->devices))) {
 		qcom_pcie_host_deinit(&pcie->pci->pp);
 		pcie->suspended = true;
 	}
@@ -4348,7 +4792,7 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 
 		if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 		    !pcie->suspended && pcie == READ_ONCE(psyche_pcie2) &&
-		    dw_pcie_link_up(pcie->pci)) {
+		    psyche_drv_is_scaled(pcie) && dw_pcie_link_up(pcie->pci)) {
 			u32 before, after, wait_us;
 			int l0_ret;
 
@@ -4363,13 +4807,13 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 			}
 		}
 		if (l0_held) {
-			unscale_ret = psyche_drv_unscale(pcie);
+			unscale_ret = psyche_drv_unscale_pcie(pcie);
 			if (unscale_ret)
 				dev_err(dev, "DRV link speed restore failed: %d\n",
 					unscale_ret);
 			psyche_pcie2_l0_release();
 		} else if (pcie == READ_ONCE(psyche_pcie2)) {
-			psyche_drv_unscale_abort();
+			psyche_drv_unscale_abort(pcie);
 		}
 		if (!pcie->suspended && pcie == READ_ONCE(psyche_pcie2))
 			psyche_pcie2_l0_try_restore(pcie);
@@ -4429,6 +4873,7 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
 	.prepare = psyche_pcie_prepare,
+	LATE_SYSTEM_SLEEP_PM_OPS(psyche_pcie_suspend_late, psyche_pcie_resume_early)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
 };
 

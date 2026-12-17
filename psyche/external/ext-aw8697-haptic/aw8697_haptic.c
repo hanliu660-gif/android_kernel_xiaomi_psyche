@@ -841,11 +841,6 @@ static int aw8697_probe(struct i2c_client *client)
 	aw->bstdbg[1] = (u8)dt_bstdbg[1];
 	aw->bstdbg[2] = (u8)dt_bstdbg[2];
 
-	if (aw->cont_drv_lvl < 80)
-		aw->cont_drv_lvl = 96;
-	if (aw->cont_drv_lvl_ov < 96)
-		aw->cont_drv_lvl_ov = 110;
-
 	aw->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(aw->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(aw->reset_gpio),

@@ -17,6 +17,7 @@
 #include "dp_rx.h"
 #include "debug.h"
 #include "hif.h"
+#include "pcic.h"
 #include "wow.h"
 #include "fw.h"
 
@@ -1123,6 +1124,10 @@ static int ath11k_core_continue_suspend_resume(struct ath11k_base *ab)
 
 	if (!ab->hw_params.supports_suspend)
 		return -EOPNOTSUPP;
+
+	if (test_bit(ATH11K_FLAG_WOW_SUSPENDED, &ab->dev_flags) ||
+	    test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+		return 0;
 
 	/* so far single_pdev_only chips have supports_suspend as true
 	 * so pass 0 as a dummy pdev_id here.
@@ -2388,6 +2393,9 @@ static void ath11k_update_11d(struct work_struct *work)
 	struct ath11k_pdev *pdev;
 	int ret, i;
 
+	if (test_bit(ATH11K_FLAG_WOW_SUSPENDED, &ab->dev_flags))
+		return;
+
 	for (i = 0; i < ab->num_radios; i++) {
 		pdev = &ab->pdevs[i];
 		ar = pdev->ar;
@@ -2602,6 +2610,9 @@ static void ath11k_core_reset(struct work_struct *work)
 
 	time_left = wait_for_completion_timeout(&ab->recovery_start,
 						ATH11K_RECOVER_START_TIMEOUT_HZ);
+
+	if (ab->hif.bus == ATH11K_BUS_PCI)
+		ath11k_pcic_ce_wake_irq_disarm(ab);
 
 	ath11k_hif_irq_disable(ab);
 	ath11k_hif_ce_irq_disable(ab);

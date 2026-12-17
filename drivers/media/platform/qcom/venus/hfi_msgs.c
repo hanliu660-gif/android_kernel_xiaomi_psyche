@@ -612,7 +612,8 @@ static void hfi_session_ftb_done(struct venus_core *core,
 		break;
 	}
 
-	if (!(hfi_flags & HFI_BUFFERFLAG_TIMESTAMPINVALID) && filled_len) {
+	if (!(hfi_flags & HFI_BUFFERFLAG_TIMESTAMPINVALID) &&
+	    (filled_len || (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME))) {
 		timestamp_us = timestamp_hi;
 		timestamp_us = (timestamp_us << 32) | timestamp_lo;
 	}

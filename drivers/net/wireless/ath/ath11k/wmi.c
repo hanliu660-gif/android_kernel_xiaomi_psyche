@@ -3,6 +3,8 @@
  * Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
+#include <linux/moduleparam.h>
+#include <linux/unaligned.h>
 #include <linux/skbuff.h>
 #include <linux/ctype.h>
 #include <net/mac80211.h>
@@ -21,6 +23,10 @@
 #include "peer.h"
 #include "testmode.h"
 #include "p2p.h"
+
+static bool ath11k_wow_wake_dump;
+module_param_named(wow_wake_dump, ath11k_wow_wake_dump, bool, 0644);
+MODULE_PARM_DESC(wow_wake_dump, "Log WoW wake metadata and up to 48 raw bytes");
 
 struct wmi_tlv_policy {
 	size_t min_len;
@@ -8521,34 +8527,41 @@ static void ath11k_probe_resp_tx_status_event(struct ath11k_base *ab,
 	kfree(tb);
 }
 
+struct ath11k_wow_capture {
+	struct wmi_wow_ev_arg ev;
+	u16 array_len;
+	u8 sample[48];
+	u8 sample_len;
+};
+
 static int ath11k_wmi_tlv_wow_wakeup_host_parse(struct ath11k_base *ab,
 						u16 tag, u16 len,
 						const void *ptr, void *data)
 {
-	struct wmi_wow_ev_arg *ev = data;
-	const char *wow_pg_fault;
-	int wow_pg_len;
+	struct ath11k_wow_capture *capture = data;
+	struct wmi_wow_ev_arg *ev = &capture->ev;
+	u32 wow_pg_len;
 
 	switch (tag) {
 	case WMI_TAG_WOW_EVENT_INFO:
+		if (len < sizeof(*ev))
+			return -EINVAL;
 		memcpy(ev, ptr, sizeof(*ev));
 		ath11k_dbg(ab, ATH11K_DBG_WMI, "wow wakeup host reason %d %s\n",
 			   ev->wake_reason, wow_reason(ev->wake_reason));
 		break;
 
 	case WMI_TAG_ARRAY_BYTE:
-		if (ev && ev->wake_reason == WOW_REASON_PAGE_FAULT) {
-			wow_pg_fault = ptr;
-			/* the first 4 bytes are length */
-			wow_pg_len = *(int *)wow_pg_fault;
-			wow_pg_fault += sizeof(int);
-			ath11k_dbg(ab, ATH11K_DBG_WMI, "wow data_len = %d\n",
-				   wow_pg_len);
+		capture->array_len = len;
+		capture->sample_len = min_t(u16, len, sizeof(capture->sample));
+		memcpy(capture->sample, ptr, capture->sample_len);
+		if (ev->wake_reason == WOW_REASON_PAGE_FAULT && len >= sizeof(u32)) {
+			/* Only page faults carry a length prefix. */
+			wow_pg_len = min_t(u32, get_unaligned_le32(ptr), len - sizeof(u32));
+			ath11k_dbg(ab, ATH11K_DBG_WMI, "wow data_len = %u\n", wow_pg_len);
 			ath11k_dbg_dump(ab, ATH11K_DBG_WMI,
 					"wow_event_info_type packet present",
-					"wow_pg_fault ",
-					wow_pg_fault,
-					wow_pg_len);
+					"wow_pg_fault ", ptr + sizeof(u32), wow_pg_len);
 		}
 		break;
 	default:
@@ -8560,18 +8573,32 @@ static int ath11k_wmi_tlv_wow_wakeup_host_parse(struct ath11k_base *ab,
 
 static void ath11k_wmi_event_wow_wakeup_host(struct ath11k_base *ab, struct sk_buff *skb)
 {
-	struct wmi_wow_ev_arg ev = { };
+	struct ath11k_wow_capture capture = {
+		.ev.wake_reason = WOW_REASON_UNSPECIFIED,
+	};
+	const struct wmi_wow_ev_arg *ev = &capture.ev;
+	const char *reason;
 	int ret;
 
 	ret = ath11k_wmi_tlv_iter(ab, skb->data, skb->len,
 				  ath11k_wmi_tlv_wow_wakeup_host_parse,
-				  &ev);
+				  &capture);
 	if (ret) {
 		ath11k_warn(ab, "failed to parse wmi wow tlv: %d\n", ret);
 		return;
 	}
 
-	ath11k_dbg(ab, ATH11K_DBG_WMI, "event wow wakeup host");
+	reason = wow_reason(ev->wake_reason) ?: "unknown";
+	ath11k_dbg(ab, ATH11K_DBG_WMI,
+		   "event wow wakeup host vdev=%u flag=%#x reason=%s(%d)\n",
+		   ev->vdev_id, ev->flag, reason, ev->wake_reason);
+	if (READ_ONCE(ath11k_wow_wake_dump))
+		dev_info_ratelimited(ab->dev, "wow wake vdev=%u reason=%s(%d) raw_flag=%#x data_len=%u array_len=%u data=%*ph\n",
+				     ev->vdev_id, reason, ev->wake_reason, ev->flag, ev->data_len,
+				     capture.array_len, (int)capture.sample_len, capture.sample);
+	if (ev->wake_reason != WOW_REASON_UNSPECIFIED)
+		ath11k_info(ab, "wow target wake vdev=%u reason=%s(%d)\n",
+			    ev->vdev_id, reason, ev->wake_reason);
 
 	complete(&ab->wow.wakeup_completed);
 }
@@ -9224,7 +9251,12 @@ int ath11k_wmi_wow_enable(struct ath11k *ar)
 
 	cmd->enable = 1;
 	cmd->pause_iface_config = WOW_IFACE_PAUSE_ENABLED;
-	ath11k_dbg(ar->ab, ATH11K_DBG_WMI, "tlv wow enable\n");
+	if (of_machine_is_compatible("xiaomi,psyche") &&
+	    ar->ab->hw_rev == ATH11K_HW_QCA6390_HW20)
+		cmd->flags = WMI_WOW_FLAG_DRV_WOW |
+			     WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW;
+	ath11k_dbg(ar->ab, ATH11K_DBG_WMI, "tlv wow enable flags=%#x\n",
+		   cmd->flags);
 
 	return ath11k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_ENABLE_CMDID);
 }

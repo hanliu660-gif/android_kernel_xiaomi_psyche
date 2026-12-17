@@ -944,6 +944,42 @@ Fixup:
 	return 0;
 }
 
+static bool pci_pm_live_d0_intact(struct pci_dev *dev)
+{
+	u16 cmd, msi, msix, lnk;
+
+	if (dev->current_state != PCI_D0)
+		return false;
+
+	if (pci_read_config_word(dev, PCI_COMMAND, &cmd) ||
+	    cmd == U16_MAX || !(cmd & PCI_COMMAND_MEMORY))
+		return false;
+
+	if (dev->is_busmaster && !(cmd & PCI_COMMAND_MASTER))
+		return false;
+
+	if (dev->msi_enabled && dev->msi_cap) {
+		if (pci_read_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, &msi) ||
+		    msi == U16_MAX || !(msi & PCI_MSI_FLAGS_ENABLE))
+			return false;
+	}
+
+	if (dev->msix_enabled && dev->msix_cap) {
+		if (pci_read_config_word(dev, dev->msix_cap + PCI_MSIX_FLAGS, &msix) ||
+		    msix == U16_MAX || !(msix & PCI_MSIX_FLAGS_ENABLE))
+			return false;
+	}
+
+	if (pci_is_pcie(dev) &&
+	    pci_pcie_type(dev) == PCI_EXP_TYPE_ROOT_PORT) {
+		if (pcie_capability_read_word(dev, PCI_EXP_LNKSTA, &lnk) ||
+		    lnk == U16_MAX || !(lnk & PCI_EXP_LNKSTA_DLLLA))
+			return false;
+	}
+
+	return true;
+}
+
 static int pci_pm_resume_noirq(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
@@ -958,10 +994,15 @@ static int pci_pm_resume_noirq(struct device *dev)
 	 * In the suspend-to-idle case, devices left in D0 during suspend will
 	 * stay in D0, so it is not necessary to restore or update their
 	 * configuration here and attempting to put them into D0 again is
-	 * pointless, so avoid doing that.
+	 * pointless, so avoid doing that.  If the live D0 hardware state is
+	 * still intact, discard the saved snapshot so pci_pm_resume() does not
+	 * run pci_restore_standard_config() (which disables MSI temporarily)
+	 * on a live D0 device.
 	 */
 	if (!(skip_bus_pm && pm_suspend_no_platform()))
 		pci_pm_default_resume_early(pci_dev);
+	else if (pci_dev->state_saved && pci_pm_live_d0_intact(pci_dev))
+		pci_load_saved_state(pci_dev, NULL);
 
 	pci_fixup_device(pci_fixup_resume_early, pci_dev);
 	pcie_pme_root_status_cleanup(pci_dev);

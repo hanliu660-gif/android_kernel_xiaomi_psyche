@@ -88,7 +88,7 @@ static void dw_chained_msi_isr(struct irq_desc *desc)
 	chained_irq_enter(chip, desc);
 
 	pp = irq_desc_get_handler_data(desc);
-	if (unlikely(psyche_pcie2_msi_intercept(pp, irq_desc_get_irq(desc)))) {
+	if (unlikely(psyche_pcie_msi_intercept(pp, irq_desc_get_irq(desc)))) {
 		chained_irq_exit(chip, desc);
 		return;
 	}

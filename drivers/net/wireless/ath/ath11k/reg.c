@@ -813,6 +813,11 @@ void ath11k_regd_update_chan_list_work(struct work_struct *work)
 	while ((params = list_first_entry_or_null(&local_update_list,
 						  struct scan_chan_list_params,
 						  list))) {
+		if (test_bit(ATH11K_FLAG_WOW_SUSPENDED, &ar->ab->dev_flags)) {
+			list_del(&params->list);
+			kfree(params);
+			continue;
+		}
 		if (ar->state_11d != ATH11K_11D_IDLE) {
 			left = wait_for_completion_timeout(&ar->completed_11d_scan,
 							   ATH11K_SCAN_TIMEOUT_HZ);
@@ -838,6 +843,11 @@ void ath11k_regd_update_chan_list_work(struct work_struct *work)
 				   "reg hw scan wait left time %d\n", left);
 		}
 
+		if (test_bit(ATH11K_FLAG_WOW_SUSPENDED, &ar->ab->dev_flags)) {
+			list_del(&params->list);
+			kfree(params);
+			continue;
+		}
 		ath11k_wmi_send_scan_chan_list_cmd(ar, params);
 		list_del(&params->list);
 		kfree(params);

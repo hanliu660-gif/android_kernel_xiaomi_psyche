@@ -40,6 +40,8 @@ extern struct fault_attr fail_gem_iova;
 struct drm_fb_helper;
 struct drm_fb_helper_surface_size;
 
+struct mipi_dsi_host;
+struct mipi_dsi_msg;
 struct msm_kms;
 struct msm_gpu;
 struct msm_mmu;
@@ -558,6 +560,10 @@ void msm_kms_shutdown(struct platform_device *pdev);
 bool msm_disp_drv_should_bind(struct device *dev, bool dpu_driver);
 
 bool msm_gpu_no_components(void);
+
+/* Private built-in MSM hooks for the L3A command-mode link. */
+int msm_dsi_host_cmd_tx_batch(struct mipi_dsi_host *host,
+			      const struct mipi_dsi_msg *msgs, size_t count);
 
 extern struct drm_framebuffer *psyche_boot_splash_fb;
 

@@ -428,6 +428,24 @@ static int dpu_hw_intf_disable_te(struct dpu_hw_intf *intf)
 	return 0;
 }
 
+void dpu_hw_intf_update_tearcheck_vsync_count(struct dpu_hw_intf *intf, u32 count)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+	u32 cfg = DPU_REG_READ(c, INTF_TEAR_SYNC_CONFIG_VSYNC);
+	u32 upper = cfg & ~GENMASK(20, 0);
+
+	count &= GENMASK(18, 0);
+
+	/* Stop external TE and the counter before changing the line period. */
+	DPU_REG_WRITE(c, INTF_TEAR_SYNC_CONFIG_VSYNC, cfg & ~(BIT(20) | BIT(19)));
+	wmb(); /* Stop counting before changing the single-buffered register. */
+
+	DPU_REG_WRITE(c, INTF_TEAR_SYNC_CONFIG_VSYNC, upper | count);
+	wmb(); /* Latch the new count before restarting external TE. */
+	DPU_REG_WRITE(c, INTF_TEAR_SYNC_CONFIG_VSYNC, upper | count | BIT(19) | BIT(20));
+	wmb(); /* Finish the update before releasing the encoder lock. */
+}
+
 static int dpu_hw_intf_connect_external_te(struct dpu_hw_intf *intf,
 		bool enable_external_te)
 {

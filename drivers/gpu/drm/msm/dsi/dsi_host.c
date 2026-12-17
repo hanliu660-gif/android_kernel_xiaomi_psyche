@@ -1421,56 +1421,61 @@ void dsi_tx_buf_put_6g(struct msm_dsi_host *msm_host)
 /*
  * prepare cmd buffer to be txed
  */
-static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
-			   const struct mipi_dsi_msg *msg)
+static void dsi_cmd_dma_pack(u8 *data, const struct mipi_dsi_msg *msg,
+			     const struct mipi_dsi_packet *packet, bool last)
 {
-	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
-	struct mipi_dsi_packet packet;
-	int len;
-	int ret;
-	u8 *data;
-
-	ret = mipi_dsi_create_packet(&packet, msg);
-	if (ret) {
-		pr_err("%s: create packet failed, %d\n", __func__, ret);
-		return ret;
-	}
-	len = (packet.size + 3) & (~0x3);
-
-	if (len > msm_host->tx_size) {
-		pr_err("%s: packet size is too big\n", __func__);
-		return -EINVAL;
-	}
-
-	data = cfg_hnd->ops->tx_buf_get(msm_host);
-	if (IS_ERR(data)) {
-		ret = PTR_ERR(data);
-		pr_err("%s: get vaddr failed, %d\n", __func__, ret);
-		return ret;
-	}
+	size_t len = ALIGN(packet->size, 4);
 
 	/* MSM specific command format in memory */
-	data[0] = packet.header[1];
-	data[1] = packet.header[2];
-	data[2] = packet.header[0];
-	data[3] = BIT(7); /* Last packet */
+	data[0] = packet->header[1];
+	data[1] = packet->header[2];
+	data[2] = packet->header[0];
+	data[3] = last ? BIT(7) : 0;
 	if (mipi_dsi_packet_format_is_long(msg->type))
 		data[3] |= BIT(6);
 	if (msg->rx_buf && msg->rx_len)
 		data[3] |= BIT(5);
 
 	/* Long packet */
-	if (packet.payload && packet.payload_length)
-		memcpy(data + 4, packet.payload, packet.payload_length);
+	if (packet->payload && packet->payload_length)
+		memcpy(data + 4, packet->payload, packet->payload_length);
 
 	/* Append 0xff to the end */
-	if (packet.size < len)
-		memset(data + packet.size, 0xff, len - packet.size);
+	if (packet->size < len)
+		memset(data + packet->size, 0xff, len - packet->size);
+}
 
+static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
+			   const struct mipi_dsi_msg *msgs, size_t count)
+{
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	struct mipi_dsi_packet packet;
+	size_t i, len = 0;
+	int ret;
+	u8 *data;
+
+	data = cfg_hnd->ops->tx_buf_get(msm_host);
+	if (IS_ERR_OR_NULL(data))
+		return data ? PTR_ERR(data) : -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		ret = mipi_dsi_create_packet(&packet, &msgs[i]);
+		if (ret)
+			goto put;
+		if (packet.size > msm_host->tx_size - len ||
+		    ALIGN(packet.size, 4) > msm_host->tx_size - len) {
+			ret = -EMSGSIZE;
+			goto put;
+		}
+		dsi_cmd_dma_pack(data + len, &msgs[i], &packet, i == count - 1);
+		len += ALIGN(packet.size, 4);
+	}
+	ret = len;
+put:
 	if (cfg_hnd->ops->tx_buf_put)
 		cfg_hnd->ops->tx_buf_put(msm_host);
 
-	return len;
+	return ret;
 }
 
 /*
@@ -1565,7 +1570,6 @@ static void __iomem *psyche_dispcc_misc;
 static void __iomem *psyche_dispcc_misc_base(void)
 {
 	struct device_node *np;
-	struct resource res;
 	void __iomem *base;
 
 	if (psyche_dispcc_misc)
@@ -1782,7 +1786,7 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
 	int bllp_len = msm_host->mode->hdisplay *
 			mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8;
 
-	len = dsi_cmd_dma_add(msm_host, msg);
+	len = dsi_cmd_dma_add(msm_host, msg, 1);
 	if (len < 0) {
 		pr_err("%s: failed to add cmd type = 0x%x\n",
 			__func__,  msg->type);
@@ -2505,6 +2509,51 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 	pm_runtime_put(&msm_host->pdev->dev);
 }
 
+/* Single-link command mode only. Check the entire group before writing. */
+int msm_dsi_host_cmd_tx_batch(struct mipi_dsi_host *host,
+			      const struct mipi_dsi_msg *msgs, size_t count)
+{
+	struct msm_dsi_host *msm_host;
+	size_t i, len = 0;
+	int ret;
+
+	if (!host || host->ops != &dsi_host_ops || !msgs || !count)
+		return -EINVAL;
+
+	msm_host = to_msm_dsi_host(host);
+	guard(mutex)(&msm_host->cmd_mutex);
+	if (!msm_host->power_on || (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		const struct mipi_dsi_msg *msg = &msgs[i];
+
+		if (msg->rx_buf || msg->rx_len || !msg->tx_buf || !msg->tx_len ||
+		    msg->tx_len > U16_MAX ||
+		    ((msg->flags ^ msgs->flags) & MIPI_DSI_MSG_USE_LPM))
+			return -EINVAL;
+
+		len += 4;
+		if (mipi_dsi_packet_format_is_long(msg->type))
+			len += ALIGN(msg->tx_len, 4);
+		if (len > msm_host->tx_size)
+			return -EMSGSIZE;
+	}
+
+	ret = msm_dsi_host_xfer_prepare(host, msgs);
+	if (ret)
+		return ret;
+
+	ret = dsi_cmd_dma_add(msm_host, msgs, count);
+	if (ret > 0)
+		ret = dsi_cmd_dma_tx(msm_host, ret);
+	msm_dsi_host_xfer_restore(host, msgs);
+	if (ret < 0)
+		return ret;
+
+	return ret == len ? 0 : -EIO;
+}
+
 int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
 				const struct mipi_dsi_msg *msg)
 {
@@ -2918,6 +2967,16 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);
 	return 0;
+}
+
+void msm_dsi_seamless_mode_set(struct msm_dsi *dsi, const struct drm_display_mode *mode)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(dsi->host);
+
+	/* Command DMA reads this mode while the link stays powered. */
+	guard(mutex)(&msm_host->cmd_mutex);
+	if (msm_host->mode)
+		drm_mode_copy(msm_host->mode, mode);
 }
 
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
