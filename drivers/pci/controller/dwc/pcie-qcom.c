@@ -4674,6 +4674,15 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (pcie->suspended || pcie->wifi_bus || pcie->pci->ops == &psyche_wifi_quiet_ops)
 		return -EIO;
 
+	/*
+	 * A wakeup request may arrive after the MHI fast-suspend handoff but
+	 * before the root-complex noirq callback.  Do not start PCIe DRV,
+	 * link scaling, or resource gating in that window.  Returning busy
+	 * here keeps the modem in D0 and lets the PM core retry cleanly.
+	 */
+	if (pm_wakeup_pending())
+		return -EBUSY;
+
 	rc2 = pcie == READ_ONCE(psyche_pcie2);
 	bridge = pcie->pci->pp.bridge;
 	if (pcie->wake_gpio &&
