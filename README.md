@@ -1,5 +1,7 @@
 # Xiaomi 12X (psyche) · Linux 6.18.32
 
+这是 Xiaomi 12X（psyche，SM8250/骁龙 870）从厂商 Linux 4.19 内核移植到 Linux 6.18 的公开源码。英文检索关键词：`Linux 4.19 to 6.18`、`Android 17 kernel port`、`Xiaomi 12X kernel`、`SM8250 psyche`、`ColorOS 17`。
+
 面向 ColorOS 17 移植的社区内核源码仓库，基于 [Android Common Kernel](https://android.googlesource.com/kernel/common/+/b1e96f99cc54fce82ed2e4f3ddc909e5e25fa5a3)。小米 12X 设备适配已同步至 `v1.0.6-6.18.32`。此仓库为纯净 GPL-2.0 内核源码，不含提权扩展、厂商固件、系统镜像或签名密钥。
 
 ## 内核更新（`v1.0.6-6.18.32`）
